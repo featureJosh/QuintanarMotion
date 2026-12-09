@@ -1,0 +1,176 @@
+import {transformDOMRect} from './transform-rect-with-matrix';
+
+const MAX_LAYER_SIZE = 4096;
+
+export const getPrecomposedLayerGeometry = ({
+	precomposeRect,
+	totalMatrix,
+	parentRect,
+	scale,
+	is3DPrecomposition,
+}: {
+	precomposeRect: DOMRect;
+	totalMatrix: DOMMatrix;
+	parentRect: DOMRect;
+	scale: number;
+	is3DPrecomposition: boolean;
+}) => {
+	if (is3DPrecomposition) {
+		// Browsers rasterize a plane at the size it is projected to.
+		const {left, top, right, bottom, width, height} = precomposeRect;
+		const corners = [
+			[left, top],
+			[right, top],
+			[right, bottom],
+			[left, bottom],
+		].map(([x, y]) => totalMatrix.transformPoint({x, y}));
+		const magnification = corners.some((corner) => corner.w <= 0)
+			? Infinity
+			: Math.max(
+					...corners.map((corner, index) => {
+						const next = corners[(index + 1) % 4];
+						return (
+							Math.hypot(
+								next.x / next.w - corner.x / corner.w,
+								next.y / next.w - corner.y / corner.w,
+							) / (index % 2 === 0 ? width : height)
+						);
+					}),
+				);
+		return {
+			rect: precomposeRect,
+			drawRect: precomposeRect,
+			scale:
+				scale *
+				Math.max(
+					1,
+					Math.floor(
+						Math.min(
+							Math.round(magnification),
+							MAX_LAYER_SIZE / (Math.max(width, height) * scale),
+						),
+					),
+				),
+			pixelWidth: null,
+			pixelHeight: null,
+		};
+	}
+
+	if (
+		totalMatrix.b !== 0 ||
+		totalMatrix.c !== 0 ||
+		!(totalMatrix.a > 0) ||
+		totalMatrix.a !== totalMatrix.d
+	) {
+		return {
+			rect: precomposeRect,
+			drawRect: precomposeRect,
+			scale,
+			pixelWidth: null,
+			pixelHeight: null,
+		};
+	}
+
+	// If the layer is only scaled and translated when it is drawn (e.g. an
+	// ancestor has `scale(0.9)`), rasterize it at that scale and align it to
+	// the device pixel grid. Otherwise text would be rasterized at 1x and
+	// resampled, shifting baselines and blurring edges.
+	const layerScale = scale * totalMatrix.a;
+	const deviceLeft = Math.floor(
+		scale *
+			(totalMatrix.a * precomposeRect.left + totalMatrix.e - parentRect.x),
+	);
+	const deviceTop = Math.floor(
+		scale * (totalMatrix.d * precomposeRect.top + totalMatrix.f - parentRect.y),
+	);
+	const deviceRight = Math.ceil(
+		scale *
+			(totalMatrix.a * precomposeRect.right + totalMatrix.e - parentRect.x),
+	);
+	const deviceBottom = Math.ceil(
+		scale *
+			(totalMatrix.d * precomposeRect.bottom + totalMatrix.f - parentRect.y),
+	);
+	const pixelWidth = deviceRight - deviceLeft;
+	const pixelHeight = deviceBottom - deviceTop;
+
+	const rect = new DOMRect(
+		(deviceLeft / scale - totalMatrix.e + parentRect.x) / totalMatrix.a,
+		(deviceTop / scale - totalMatrix.f + parentRect.y) / totalMatrix.d,
+		pixelWidth / layerScale,
+		pixelHeight / layerScale,
+	);
+
+	return {
+		rect,
+		drawRect: rect,
+		scale: layerScale,
+		pixelWidth,
+		pixelHeight,
+	};
+};
+
+// A filter can bring offscreen samples into view. For a plain opacity layer,
+// only the pixels sampled by the parent canvas need a backing store.
+export const getVisibleLayerGeometry = ({
+	layer,
+	totalMatrix,
+	parentRect,
+}: {
+	layer: ReturnType<typeof getPrecomposedLayerGeometry>;
+	totalMatrix: DOMMatrix;
+	parentRect: DOMRect;
+}) => {
+	const {rect, scale} = layer;
+	const visible = transformDOMRect({
+		rect: parentRect,
+		matrix: totalMatrix.inverse(),
+	});
+	const width = layer.pixelWidth ?? Math.ceil(rect.width * scale);
+	const height = layer.pixelHeight ?? Math.ceil(rect.height * scale);
+	const xPixelsPerUnit = width / rect.width;
+	const yPixelsPerUnit = height / rect.height;
+	// The uniform-scale path is already aligned to the destination device
+	// pixels. Other affine transforms resample the edges of the source image.
+	const padding = layer.pixelWidth === null ? 1 : 0;
+	const left = Math.max(
+		0,
+		Math.floor((visible.left - rect.left) * xPixelsPerUnit) - padding,
+	);
+	const top = Math.max(
+		0,
+		Math.floor((visible.top - rect.top) * yPixelsPerUnit) - padding,
+	);
+	const right = Math.min(
+		width,
+		Math.ceil((visible.right - rect.left) * xPixelsPerUnit) + padding,
+	);
+	const bottom = Math.min(
+		height,
+		Math.ceil((visible.bottom - rect.top) * yPixelsPerUnit) + padding,
+	);
+	// A singular transform has no drawable area and its inverse contains NaNs.
+	if (!(right > left && bottom > top)) return null;
+
+	const pixelWidth = right - left;
+	const pixelHeight = bottom - top;
+	// Anchor the capture to the original raster grid. At fractional export
+	// scales the full canvas is rounded up before drawImage maps it into rect.
+	return {
+		rect: new DOMRect(
+			rect.left + left / scale,
+			rect.top + top / scale,
+			pixelWidth / scale,
+			pixelHeight / scale,
+		),
+		drawRect: new DOMRect(
+			rect.left + left / xPixelsPerUnit,
+			rect.top + top / yPixelsPerUnit,
+			pixelWidth / xPixelsPerUnit,
+			pixelHeight / yPixelsPerUnit,
+		),
+		scale,
+		pixelWidth,
+		pixelHeight,
+	};
+};
