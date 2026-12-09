@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import http, {type IncomingMessage, type ServerResponse} from 'node:http';
 import path from 'node:path';
-import type {ServerEvent, SessionInfo} from '../shared/types';
+import type {ClientVersionInfo, ServerEvent, SessionInfo} from '../shared/types';
 import {
 	ANONYMOUS,
 	NAME_HELP,
@@ -14,20 +14,24 @@ import {
 	type Identity,
 } from './auth';
 import {APP_ROOT, APP_VERSION, loadConfig} from './config';
+import {Bridges} from './bridges';
 import {EventHub} from './events';
+import {INSTALLER_VERSION, installPs1, installSh, originOk, stubSkill} from './installers';
 import {handleMcp} from './mcp';
+import {MediaService, derivedFileOk} from './media';
 import {RenderService} from './render';
 import {HttpError, Store, assetNameProblem, newId} from './store';
-import {aiInstructions, setupText} from './text';
+import {GUIDE_VERSION, aiInstructions, guideText, installLines, setupText} from './text';
 
 const config = loadConfig();
 const hub = new EventHub();
 const store = new Store(config.dataDir, hub);
 let boundPort = config.port;
 const render = new RenderService(store, hub, () => boundPort, config.renderConcurrency);
+const media = new MediaService(store, hub);
+const bridges = new Bridges(store, hub, config.comfyUrl, config.blenderPort);
 
 const WEB_DIR = path.join(APP_ROOT, 'dist', 'web');
-const SKILL_FILE = path.join(APP_ROOT, 'skill', 'SKILL.md');
 const MAX_JSON = 32 * 1024 * 1024;
 const MAX_UPLOAD = 4 * 1024 * 1024 * 1024;
 const MAX_IMPORT = 1024 * 1024 * 1024;
@@ -230,9 +234,21 @@ const handle = async (req: IncomingMessage, res: ServerResponse) => {
 		return wantsHtml(req) ? serveApp(req, res) : sendText(res, 200, setupText(origin));
 	}
 	if (p0 === 'health' && parts.length === 1) return sendJson(res, 200, {ok: true, version: APP_VERSION});
-	if (p0 === 'skill.md' && parts.length === 1) {
-		const md = await fsp.readFile(SKILL_FILE, 'utf8').catch(() => '# QuintanarMotion\n\nSkill file missing on the host.\n');
-		return sendText(res, 200, md.replaceAll('{{ORIGIN}}', origin), 'text/markdown; charset=utf-8');
+	if (p0 === 'skill.md' && parts.length === 1) return sendText(res, 200, guideText(origin), 'text/markdown; charset=utf-8');
+	if (p0 === 'skill-stub.md' && parts.length === 1) return sendText(res, 200, stubSkill(origin), 'text/markdown; charset=utf-8');
+	if ((p0 === 'install.ps1' || p0 === 'install.sh') && parts.length === 1) {
+		if (!originOk(origin)) throw new HttpError(400, 'Bad Host header');
+		const params = {
+			origin,
+			user: url.searchParams.get('user'),
+			key: url.searchParams.get('key'),
+			dry: ['1', 'true', 'yes'].includes(url.searchParams.get('dry') ?? ''),
+		};
+		return sendText(res, 200, p0 === 'install.ps1' ? installPs1(params) : installSh(params));
+	}
+	if (p0 === 'client-version' && parts.length === 1) {
+		const info: ClientVersionInfo = {appVersion: APP_VERSION, installerVersion: INSTALLER_VERSION, guideVersion: GUIDE_VERSION, install: installLines(origin)};
+		return sendJson(res, 200, info);
 	}
 	if (p0 === 'setup.txt' && parts.length === 1) return sendText(res, 200, setupText(origin));
 	if (p0 === 'setup' && parts.length === 1) return wantsHtml(req) ? serveApp(req, res) : sendText(res, 200, setupText(origin));
@@ -270,7 +286,13 @@ const handle = async (req: IncomingMessage, res: ServerResponse) => {
 			const info: SessionInfo = {name: id.name, authenticated: id.authenticated};
 			return sendJson(res, 200, info);
 		}
+		// Installer password check: 200 {ok, name} or 401.
+		if (p1 === 'check' && parts.length === 2) {
+			requireAuth(id);
+			return sendJson(res, 200, {ok: true, name: id.name});
+		}
 		requireAuth(id);
+		if (p1 === 'bridges' && parts.length === 2 && method === 'GET') return sendJson(res, 200, await bridges.info());
 		if (p1 === 'compositions' && parts.length === 2) {
 			if (method === 'GET') return sendJson(res, 200, await store.list());
 			if (method === 'POST') {
@@ -362,7 +384,7 @@ const handle = async (req: IncomingMessage, res: ServerResponse) => {
 				}
 			}
 			if (r0 === 'assets' && rest.length === 1) {
-				if (method === 'GET') return sendJson(res, 200, await store.listAssets(slug));
+				if (method === 'GET') return sendJson(res, 200, await media.list(slug));
 				if (method === 'POST') {
 					const author = requireName(id);
 					const name = url.searchParams.get('name') ?? '';
@@ -384,7 +406,8 @@ const handle = async (req: IncomingMessage, res: ServerResponse) => {
 			}
 			if (r0 === 'render' && rest.length === 1 && method === 'POST') {
 				const author = requireName(id);
-				return sendJson(res, 202, await render.queueRender(slug, author));
+				const b = await readJsonBody(req);
+				return sendJson(res, 202, await render.queueRender(slug, author, {normalize: b.normalize !== false}));
 			}
 			if (r0 === 'export' && rest.length === 1 && method === 'GET') {
 				const zip = await store.exportZip(slug);
@@ -410,6 +433,14 @@ const handle = async (req: IncomingMessage, res: ServerResponse) => {
 			p2 === 'renders' ? {'Content-Disposition': `attachment; filename="${p3}"`} : {'Cache-Control': 'private, max-age=60'};
 		return serveFile(req, res, file, extra);
 	}
+	// Derived files of the FFmpeg pipeline: /c/<slug>/assets/.<meta|proxy|thumbs|wave>/<asset name><ext>
+	if (p0 === 'c' && parts.length === 5 && p2 === 'assets' && p3?.startsWith('.')) {
+		requireAuth(id);
+		const c = await store.need(p1);
+		const kind = p3.slice(1);
+		if (!derivedFileOk(kind, p4)) throw new HttpError(404, 'File not found');
+		return serveFile(req, res, path.join(c.dir, 'assets', p3, p4), {'Cache-Control': 'private, max-age=60'});
+	}
 
 	// MCP
 	if ((p0 === 'mcp' && parts.length === 1) || (parts.length === 2 && p1 === 'mcp')) {
@@ -425,7 +456,7 @@ const handle = async (req: IncomingMessage, res: ServerResponse) => {
 				return sendJson(res, 400, {jsonrpc: '2.0', error: {code: -32700, message: 'Parse error'}, id: null});
 			}
 		}
-		return handleMcp(req, res, body, {store, render, id, defaultSlug, origin});
+		return handleMcp(req, res, body, {store, render, media, bridges, id, defaultSlug, origin});
 	}
 
 	// Static web app files

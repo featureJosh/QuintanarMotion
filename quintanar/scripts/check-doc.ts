@@ -1,6 +1,7 @@
 // Self-check for src/shared/doc.ts. Run: npx tsx scripts/check-doc.ts
-import {createEmptyDoc, processEdit, resolveConflict, replaceDoc, validateDoc, type DocState} from '../src/shared/doc';
+import {createEmptyDoc, itemStart, processEdit, resolveConflict, replaceDoc, validateDoc, type DocState} from '../src/shared/doc';
 import type {Conflict, Item} from '../src/shared/types';
+import {sampleDoc} from '../src/remotion/sample';
 
 let failures = 0;
 let n = 0;
@@ -166,6 +167,93 @@ check('resolve value on removed item path re-adds it', r.ok && !!r.state.doc.ite
 const restored = {...s.doc, title: 'Restored', items: {...s.doc.items}};
 const rd = replaceDoc(s, restored, 'Alice');
 check('replaceDoc applies and records title', rd.ok && rd.state.doc.title === 'Restored' && rd.state.pathRevs['["title"]']?.author === 'Alice', rd);
+
+// 9. New shapes: easing names, reveals, motion paths, markers, html / three / code items.
+check('sample doc is valid', validateDoc(sampleDoc).length === 0, validateDoc(sampleDoc));
+const withItem = (item: unknown, extra: Record<string, unknown> = {}) => {
+	const d = {...createEmptyDoc({slug: 'shapes'}), ...extra} as Record<string, unknown>;
+	const it = item as {id: string};
+	d.items = {[it.id]: item};
+	d.order = [it.id];
+	return validateDoc(d);
+};
+const base = {from: 0, durationInFrames: 30, layout: {x: 0, y: 0, width: 100, height: 100}};
+const animated = (easing: unknown) =>
+	withItem({...text('e', 'x'), animations: {a: {property: 'x', keyframes: [{frame: 0, value: 0, easing}, {frame: 10, value: 5}]}}});
+for (const e of ['ease-out', 'power3.inOut', 'expo.out', 'elastic.in', 'steps(4)', 'cubic-bezier(0.2, 0, 0, 1)', 'spring-wobbly']) {
+	check(`easing ${e} accepted`, animated(e).length === 0, animated(e));
+}
+for (const e of ['power5.out', 'steps(0)', 'cubic-bezier(2,0,0,1)', 'bouncy']) {
+	const errs = animated(e);
+	check(`easing ${e} rejected with readable message`, errs.length === 1 && /easing .* is unknown/.test(errs[0]), errs);
+}
+check(
+	'line reveal with style/from accepted',
+	withItem({...text('r', 'a\nb'), props: {text: 'a\nb', reveal: {by: 'line', stagger: 4, style: 'mask', duration: 10, easing: 'expo.out', from: 'random'}}}).length === 0,
+);
+check(
+	'reveal with unknown style rejected',
+	withItem({...text('r', 'a'), props: {text: 'a', reveal: {by: 'word', stagger: 4, style: 'wiggle'}}}).some((e) => /reveal.style/.test(e)),
+);
+const pathAnim = (svgPath: unknown) =>
+	withItem({...text('p', 'x'), animations: {m: {property: 'path', svgPath, autoRotate: true, keyframes: [{frame: 0, value: 0}, {frame: 30, value: 1}]}}});
+check('motion path accepted', pathAnim('M 0 0 C 100 0 200 100 300 100').length === 0, pathAnim('M 0 0 C 100 0 200 100 300 100'));
+check('garbage motion path rejected', pathAnim('wiggle around').some((e) => /svgPath is not a valid SVG path/.test(e)), pathAnim('wiggle around'));
+check('missing motion path rejected', pathAnim(undefined).some((e) => /svgPath must be an SVG path/.test(e)));
+check('animation property typo rejected', withItem({...text('p', 'x'), animations: {m: {property: 'pth', keyframes: [{frame: 0, value: 0}]}}}).some((e) => /property must be one of/.test(e)));
+
+// Markers.
+const markers = {beat: {frame: 40, label: 'Beat'}};
+const marked = {...text('m', 'x'), from: 5, fromMarker: {marker: 'beat', offset: -2}} as Item;
+check('fromMarker + markers accepted', withItem(marked, {markers}).length === 0, withItem(marked, {markers}));
+check('fromMarker to a missing marker accepted (falls back to from)', withItem(marked).length === 0, withItem(marked));
+check('itemStart uses marker frame + offset', itemStart({markers}, marked) === 38, itemStart({markers}, marked));
+check('itemStart falls back to from', itemStart({}, marked) === 5);
+check('bad marker rejected', withItem(text('t', 'x'), {markers: {beat: {frame: -3}}}).some((e) => /markers.beat must be/.test(e)));
+check('bad fromMarker rejected', withItem({...text('t', 'x'), fromMarker: {offset: 2}}).some((e) => /fromMarker must be/.test(e)));
+{
+	let ms: DocState = {doc: createEmptyDoc({slug: 'mk'}), rev: 0, pathRevs: {}};
+	ms = edit(ms, 'Alice', 0, [{op: 'set', path: ['markers', 'intro'], value: {frame: 12, label: 'Intro'}}]).state;
+	check('markers settable by op', ms.doc.markers?.intro?.frame === 12, ms.doc);
+	ms = edit(ms, 'Alice', ms.rev, [{op: 'delete', path: ['markers']}]).state;
+	check('markers deletable by op', ms.doc.markers === undefined, ms.doc);
+	const badMk = processEdit(ms, {baseRev: ms.rev, ops: [{op: 'set', path: ['markers', 'x'], value: {frame: 'soon'}}]}, 'Alice', idt());
+	check('invalid marker edit rejected', !badMk.ok && /markers.x/.test(badMk.error), badMk);
+}
+
+// html
+check('html item accepted', withItem({id: 'h', type: 'html', ...base, props: {html: '<b>hi</b>', css: 'b{color:red}', script: 'timeline.to(root, {x: 10})'}}).length === 0);
+check('html without html rejected', withItem({id: 'h', type: 'html', ...base, props: {css: ''}}).some((e) => /props.html must be/.test(e)));
+
+// three
+const three = (props: unknown) => withItem({id: 'th', type: 'three', ...base, props});
+const okThree = {
+	camera: {position: [0, 0, 5], lookAt: [0, 0, 0], fov: 45},
+	lights: {a: {kind: 'ambient', intensity: 0.4}, d: {kind: 'directional', position: [1, 2, 3]}},
+	objects: {
+		t: {kind: 'torus', color: '#f00', rotation: [30, 0, 0], scale: 1.5, animations: {s: {property: 'rotation.y', keyframes: [{frame: 0, value: 0}, {frame: 30, value: 360}]}}},
+		m: {kind: 'model', src: 'asset:robot.glb', scale: [1, 2, 1]},
+		l: {kind: 'text', text: 'Hi'},
+	},
+};
+check('three item accepted', three(okThree).length === 0, three(okThree));
+check('three without camera rejected', three({objects: {}}).some((e) => /camera must be/.test(e)));
+check('three model without src rejected', three({...okThree, objects: {m: {kind: 'model'}}}).some((e) => /src is required for kind model/.test(e)));
+check('three unknown object kind rejected', three({...okThree, objects: {x: {kind: 'teapot'}}}).some((e) => /kind one of/.test(e)));
+check('three bad vector rejected', three({...okThree, objects: {x: {kind: 'box', position: [1, 2]}}}).some((e) => /position must be \[x,y,z\]/.test(e)));
+check(
+	'three bad animation property rejected',
+	three({...okThree, objects: {x: {kind: 'box', animations: {a: {property: 'spin', keyframes: [{frame: 0, value: 1}]}}}}}).some((e) => /property must be one of position.x/.test(e)),
+);
+check('three bad light rejected', three({...okThree, lights: {x: {kind: 'laser'}}}).some((e) => /lights.x must be/.test(e)));
+
+// code
+const code = (props: unknown) => withItem({id: 'c', type: 'code', ...base, props});
+check('code item accepted', code({code: 'a()\nb()', language: 'ts', from: 'a()', highlight: [2], theme: 'light', transitionFrames: 20}).length === 0);
+check('code without language rejected', code({code: 'x'}).some((e) => /props.language must be/.test(e)));
+check('code bad highlight rejected', code({code: 'x', language: 'js', highlight: [0, 'two']}).some((e) => /highlight must be/.test(e)));
+check('code bad theme rejected', code({code: 'x', language: 'js', theme: 'neon'}).some((e) => /theme must be/.test(e)));
+check('unknown item type lists the new types', withItem({id: 'z', type: 'lottie', ...base, props: {}}).some((e) => /html, three, code/.test(e)));
 
 console.log(`\n${n - failures}/${n} checks passed`);
 if (failures > 0) process.exit(1);

@@ -9,6 +9,10 @@ export type Config = {
 	password: string;
 	dataDir: string;
 	renderConcurrency: number;
+	// ComfyUI HTTP API (AI images/clips). Default http://127.0.0.1:8188.
+	comfyUrl: string;
+	// blender-mcp addon socket on localhost. Default 9876.
+	blenderPort: number;
 	configPath: string;
 };
 
@@ -53,6 +57,8 @@ export const loadConfig = (): Config => {
 		password: process.env.QM_PASSWORD || (typeof file.password === 'string' ? file.password : defaults.password),
 		dataDir: path.resolve(process.env.QM_DATA_DIR || (typeof file.dataDir === 'string' ? file.dataDir : defaults.dataDir)),
 		renderConcurrency: Math.max(1, Math.min(4, Number(file.renderConcurrency) || defaults.renderConcurrency)),
+		comfyUrl: (process.env.QM_COMFY_URL || (typeof file.comfyUrl === 'string' && file.comfyUrl ? file.comfyUrl : 'http://127.0.0.1:8188')).replace(/\/+$/, ''),
+		blenderPort: Number(process.env.QM_BLENDER_PORT) || (typeof file.blenderPort === 'number' ? file.blenderPort : 9876),
 		configPath,
 	};
 	if (!Number.isInteger(cfg.port) || cfg.port <= 0 || cfg.port > 65535) throw new Error(`Invalid port ${cfg.port}`);

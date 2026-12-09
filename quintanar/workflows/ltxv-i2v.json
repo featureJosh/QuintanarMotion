@@ -1,0 +1,56 @@
+{
+	"_quintanar": {
+		"title": "LTX-Video image-to-video",
+		"kind": "video",
+		"input": "image",
+		"description": "LTX-Video 2B, animates a start image (from_asset). Needs checkpoints/ltx-video-2b-v0.9.5.safetensors and text_encoders/t5xxl_fp16.safetensors. Describe the motion in a long prompt. Frames 8n+1, size multiples of 32.",
+		"defaults": {
+			"width": 768,
+			"height": 512,
+			"frames": 97,
+			"fps": 24,
+			"negative": "low quality, worst quality, deformed, distorted, disfigured, motion smear, motion artifacts, fused fingers, bad anatomy, weird hand, ugly"
+		},
+		"sizeStep": 32,
+		"frames": {"step": 8, "offset": 1, "min": 9, "max": 257}
+	},
+	"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "ltx-video-2b-v0.9.5.safetensors"}},
+	"2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "t5xxl_fp16.safetensors", "type": "ltxv"}},
+	"3": {"class_type": "CLIPTextEncode", "inputs": {"text": "{{prompt}}", "clip": ["2", 0]}},
+	"4": {"class_type": "CLIPTextEncode", "inputs": {"text": "{{negative}}", "clip": ["2", 0]}},
+	"13": {"class_type": "LoadImage", "inputs": {"image": "{{image}}"}},
+	"14": {
+		"class_type": "LTXVImgToVideo",
+		"inputs": {
+			"positive": ["3", 0],
+			"negative": ["4", 0],
+			"vae": ["1", 2],
+			"image": ["13", 0],
+			"width": "{{width}}",
+			"height": "{{height}}",
+			"length": "{{frames}}",
+			"batch_size": 1,
+			"strength": 1
+		}
+	},
+	"5": {"class_type": "LTXVConditioning", "inputs": {"positive": ["14", 0], "negative": ["14", 1], "frame_rate": "{{fps}}"}},
+	"7": {"class_type": "LTXVScheduler", "inputs": {"steps": 30, "max_shift": 2.05, "base_shift": 0.95, "stretch": true, "terminal": 0.1, "latent": ["14", 2]}},
+	"8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+	"9": {
+		"class_type": "SamplerCustom",
+		"inputs": {
+			"model": ["1", 0],
+			"add_noise": true,
+			"noise_seed": "{{seed}}",
+			"cfg": 3,
+			"positive": ["5", 0],
+			"negative": ["5", 1],
+			"sampler": ["8", 0],
+			"sigmas": ["7", 0],
+			"latent_image": ["14", 2]
+		}
+	},
+	"10": {"class_type": "VAEDecode", "inputs": {"samples": ["9", 0], "vae": ["1", 2]}},
+	"11": {"class_type": "CreateVideo", "inputs": {"images": ["10", 0], "fps": "{{fps}}"}},
+	"12": {"class_type": "SaveVideo", "inputs": {"video": ["11", 0], "filename_prefix": "quintanar/ltxv-i2v", "format": "mp4"}}
+}

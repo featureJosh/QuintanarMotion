@@ -2,10 +2,69 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import type {CompositionDoc, RenderJob, RendererProps} from '../shared/types';
+import type {CompositionDoc, LoudnessReport, RenderJobInfo as RenderJob, RendererProps} from '../shared/types';
 import {APP_ROOT} from './config';
 import type {EventHub} from './events';
+import {FFMPEG, ffmpegAvailable, parseLoudnorm, probe, runBin} from './ffmpeg';
 import {HttpError, newId, type Store} from './store';
+
+// Loudness target of every render: -14 LUFS integrated, -1.5 dBTP true peak, LRA 11.
+export const LOUDNESS_TARGET = {I: -14, TP: -1.5, LRA: 11};
+
+// True when some item can make sound: an audio item, or a video item that is not muted / at volume 0.
+export const docHasSound = (doc: CompositionDoc) =>
+	Object.values(doc.items).some((it) => {
+		const p = it.props as {volume?: number; muted?: boolean};
+		if (it.type === 'audio') return p.volume !== 0;
+		if (it.type === 'video') return !p.muted && p.volume !== 0;
+		return false;
+	});
+
+const num = (v: string | undefined) => {
+	const n = Number(v);
+	return Number.isFinite(n) ? n : NaN;
+};
+
+// Two-pass ffmpeg loudnorm in place (video stream copied). Never throws: problems end up in `skipped`.
+export const normalizeLoudness = async (file: string): Promise<LoudnessReport> => {
+	const T = LOUDNESS_TARGET;
+	const report: LoudnessReport = {target: {...T}, applied: false};
+	if (!(await ffmpegAvailable())) return {...report, skipped: 'ffmpeg is not on the host PATH'};
+	try {
+		const info = await probe(file);
+		if (!info.streams?.some((s) => s.codec_type === 'audio')) return {...report, skipped: 'the render has no audio track'};
+		const filter = `loudnorm=I=${T.I}:TP=${T.TP}:LRA=${T.LRA}`;
+		const p1 = await runBin(FFMPEG, ['-hide_banner', '-nostats', '-i', file, '-map', '0:a:0', '-af', `${filter}:print_format=json`, '-f', 'null', '-']);
+		const m = parseLoudnorm(p1.stderr);
+		if (p1.code !== 0 || !m) return {...report, skipped: `loudness measurement failed: ${p1.stderr.trim().split('\n').slice(-2).join(' | ')}`};
+		const measured = {I: num(m.input_i), TP: num(m.input_tp), LRA: num(m.input_lra), thresh: num(m.input_thresh)};
+		if (!Number.isFinite(measured.I) || measured.I < -70) {
+			return {...report, measured, skipped: 'the audio is silent'};
+		}
+		report.measured = measured;
+		const tmp = `${file}.${newId().replace(/[^a-zA-Z0-9]/g, 'x')}.norm.mp4`;
+		const p2filter =
+			`${filter}:measured_I=${m.input_i}:measured_TP=${m.input_tp}:measured_LRA=${m.input_lra}` +
+			`:measured_thresh=${m.input_thresh}:offset=${m.target_offset}:linear=true:print_format=json`;
+		const p2 = await runBin(FFMPEG, [
+			'-hide_banner', '-nostats', '-y', '-i', file,
+			'-map', '0:v?', '-map', '0:a:0',
+			'-c:v', 'copy', '-af', p2filter, '-ar', '48000', '-c:a', 'aac', '-b:a', '320k',
+			'-movflags', '+faststart', tmp,
+		]);
+		const o = parseLoudnorm(p2.stderr);
+		if (p2.code !== 0) {
+			await fsp.rm(tmp, {force: true});
+			return {...report, skipped: `loudness normalization failed: ${p2.stderr.trim().split('\n').slice(-2).join(' | ')}`};
+		}
+		await fsp.rename(tmp, file);
+		report.applied = true;
+		if (o) report.output = {I: num(o.output_i), TP: num(o.output_tp), LRA: num(o.output_lra)};
+		return report;
+	} catch (e) {
+		return {...report, skipped: `loudness normalization failed: ${(e as Error).message}`};
+	}
+};
 
 type Renderer = typeof import('@remotion/renderer');
 type HeadlessBrowser = Awaited<ReturnType<Renderer['openBrowser']>>;
@@ -136,12 +195,20 @@ export class RenderService {
 		return this.jobs.find((j) => j.id === id);
 	}
 
-	async queueRender(slug: string, requestedBy: string): Promise<RenderJob> {
+	async queueRender(slug: string, requestedBy: string, opts: {normalize?: boolean} = {}): Promise<RenderJob> {
 		await this.store.need(slug);
 		if (!fs.existsSync(ENTRY_POINT)) {
 			throw new HttpError(503, 'Rendering is not available: the renderer entry src/remotion/index.ts is missing on the host');
 		}
-		const job: RenderJob = {id: newId(), slug, status: 'queued', progress: 0, requestedBy, createdAt: new Date().toISOString()};
+		const job: RenderJob = {
+			id: newId(),
+			slug,
+			status: 'queued',
+			progress: 0,
+			requestedBy,
+			createdAt: new Date().toISOString(),
+			normalize: opts.normalize !== false,
+		};
 		this.jobs.push(job);
 		if (this.jobs.length > 200) this.jobs.shift();
 		this.hub.broadcast(slug, {type: 'render', job: {...job}});
@@ -157,7 +224,7 @@ export class RenderService {
 	private async runJob(job: RenderJob) {
 		try {
 			const c = await this.store.need(job.slug);
-			this.update(job, {status: 'rendering', progress: 0});
+			this.update(job, {status: 'rendering', phase: 'rendering', progress: 0});
 			const doc = c.state.doc;
 			const {r, serveUrl, inputProps, puppeteerInstance, composition} = await this.select(doc);
 			const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
@@ -182,7 +249,16 @@ export class RenderService {
 					}
 				},
 			});
-			this.update(job, {status: 'done', progress: 1, file});
+			let loudness: LoudnessReport;
+			if (!job.normalize) {
+				loudness = {target: {...LOUDNESS_TARGET}, applied: false, skipped: 'normalize:false was requested'};
+			} else if (!docHasSound(doc)) {
+				loudness = {target: {...LOUDNESS_TARGET}, applied: false, skipped: 'the composition has no audio or video item with sound'};
+			} else {
+				this.update(job, {phase: 'normalizing', progress: 0.99});
+				loudness = await normalizeLoudness(path.join(dir, file));
+			}
+			this.update(job, {status: 'done', phase: undefined, progress: 1, file, loudness});
 		} catch (e) {
 			this.update(job, {status: 'failed', error: (e as Error).message});
 		}

@@ -297,7 +297,7 @@ export const Editor: React.FC<{store: Store; localFileName?: string}> = ({store,
 					store.assets.find((a) => a.name === assetName)?.url ??
 					(store.assetBase ? `${store.assetBase}/${encodeURIComponent(assetName ?? '')}` : undefined);
 				if (type !== 'image' && url) {
-					const secs = await probeDuration(url, type);
+					const secs = await probeDuration(url, type as 'video' | 'audio');
 					dur = secs ? Math.max(1, Math.round(secs * fps)) : fps * 5;
 				} else if (type === 'image') dur = Math.max(1, Math.min(fps * 5, doc.durationInFrames - from));
 				if (type === 'image') item = {id, type, name: assetName, from, durationInFrames: dur, layout: full, props: {src, fit: 'contain'}};

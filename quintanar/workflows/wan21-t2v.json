@@ -1,0 +1,42 @@
+{
+	"_quintanar": {
+		"title": "Wan 2.1 1.3B text-to-video",
+		"kind": "video",
+		"input": "text",
+		"description": "Wan 2.1 T2V 1.3B (~8 GB VRAM), better motion than LTX but slower. Needs diffusion_models/wan2.1_t2v_1.3B_fp16.safetensors, text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors, vae/wan_2.1_vae.safetensors. 16 fps, frames 4n+1 (33 = ~2 s, 81 = ~5 s), size multiples of 16 (832x480 native).",
+		"defaults": {
+			"width": 832,
+			"height": 480,
+			"frames": 33,
+			"fps": 16,
+			"negative": "bright colors, overexposed, static, blurred details, subtitles, worst quality, low quality, JPEG artifacts, ugly, deformed, extra fingers, poorly drawn hands, poorly drawn face, fused fingers, still picture, messy background, many people in the background, walking backwards"
+		},
+		"sizeStep": 16,
+		"frames": {"step": 4, "offset": 1, "min": 5, "max": 129}
+	},
+	"1": {"class_type": "UNETLoader", "inputs": {"unet_name": "wan2.1_t2v_1.3B_fp16.safetensors", "weight_dtype": "default"}},
+	"2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors", "type": "wan"}},
+	"3": {"class_type": "VAELoader", "inputs": {"vae_name": "wan_2.1_vae.safetensors"}},
+	"4": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["1", 0], "shift": 8}},
+	"5": {"class_type": "CLIPTextEncode", "inputs": {"text": "{{prompt}}", "clip": ["2", 0]}},
+	"6": {"class_type": "CLIPTextEncode", "inputs": {"text": "{{negative}}", "clip": ["2", 0]}},
+	"7": {"class_type": "EmptyHunyuanLatentVideo", "inputs": {"width": "{{width}}", "height": "{{height}}", "length": "{{frames}}", "batch_size": 1}},
+	"8": {
+		"class_type": "KSampler",
+		"inputs": {
+			"seed": "{{seed}}",
+			"steps": 30,
+			"cfg": 6,
+			"sampler_name": "uni_pc",
+			"scheduler": "simple",
+			"denoise": 1,
+			"model": ["4", 0],
+			"positive": ["5", 0],
+			"negative": ["6", 0],
+			"latent_image": ["7", 0]
+		}
+	},
+	"9": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
+	"10": {"class_type": "CreateVideo", "inputs": {"images": ["9", 0], "fps": "{{fps}}"}},
+	"11": {"class_type": "SaveVideo", "inputs": {"video": ["10", 0], "filename_prefix": "quintanar/wan21", "format": "mp4"}}
+}

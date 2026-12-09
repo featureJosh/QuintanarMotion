@@ -75,8 +75,18 @@ const readJson = async <T>(file: string, fallback: T): Promise<T> => {
 export class Store {
 	private comps = new Map<string, Promise<Comp | null>>();
 	private creating = new Set<string>();
+	// Called after files were added to a composition's assets (upload, import). Set by MediaService.
+	onAssetsChanged: ((slug: string) => void) | null = null;
 
 	constructor(public dataDir: string, private hub: EventHub) {}
+
+	private assetsChanged(slug: string) {
+		try {
+			this.onAssetsChanged?.(slug);
+		} catch {
+			// processing is best effort
+		}
+	}
 
 	dirOf(slug: string) {
 		return path.join(this.dataDir, slug);
@@ -401,6 +411,9 @@ export class Store {
 			await this.commit(c, {}, author, `Upload asset ${name}`);
 			const st = await fsp.stat(dest);
 			return {name, size: st.size, url: `/c/${slug}/assets/${encodeURIComponent(name)}`};
+		}).then((info) => {
+			this.assetsChanged(slug);
+			return info;
 		});
 	}
 
@@ -459,6 +472,7 @@ export class Store {
 		const existing = await this.get(target);
 		if (!existing) {
 			const c = await this.create(target, author, {doc: {...doc, slug: target}, comments, assets, message: `Import ${target}`});
+			this.assetsChanged(target);
 			return {slug: target, created: true, rev: c.state.rev};
 		}
 		if (!overwrite) throw new HttpError(409, `Composition "${target}" already exists; pass overwrite=1 or pick another slug`);
@@ -470,6 +484,9 @@ export class Store {
 			}
 			await this.commit(existing, {state: out.changed ? out.state : undefined, comments}, author, `Import over ${target}`);
 			return {slug: target, created: false, rev: existing.state.rev};
+		}).then((r) => {
+			this.assetsChanged(target);
+			return r;
 		});
 	}
 }

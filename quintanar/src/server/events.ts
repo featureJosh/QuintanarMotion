@@ -1,5 +1,5 @@
 import type {ServerResponse} from 'node:http';
-import type {ServerEvent} from '../shared/types';
+import type {AnyServerEvent as ServerEvent} from '../shared/types';
 
 type Client = {res: ServerResponse; name: string};
 

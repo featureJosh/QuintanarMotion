@@ -10,14 +10,24 @@ import {
 	type EasingName,
 	type EditRequest,
 	type EditResult,
+	type GsapEaseFamily,
 	type Item,
 	type ItemType,
 	type Op,
 	type PathRevs,
+	type RevealStyle,
+	type SpringPreset,
+	type ThreeAnimProperty,
 } from './types';
+import {getLength} from '@remotion/paths';
 
-export const ITEM_TYPES: ItemType[] = ['text', 'image', 'video', 'audio', 'shape'];
+export const ITEM_TYPES: ItemType[] = ['text', 'image', 'video', 'audio', 'shape', 'html', 'three', 'code'];
 export const ANIMATABLE: AnimatableProperty[] = ['x', 'y', 'scale', 'rotation', 'opacity', 'blur'];
+// Every animation property, including the motion path.
+export const ANIMATION_PROPERTIES: (AnimatableProperty | 'path')[] = [...ANIMATABLE, 'path'];
+export const GSAP_FAMILIES: GsapEaseFamily[] = ['power1', 'power2', 'power3', 'power4', 'expo', 'circ', 'sine', 'back', 'elastic', 'bounce'];
+export const SPRING_PRESETS: SpringPreset[] = ['spring', 'spring-gentle', 'spring-wobbly', 'spring-stiff', 'spring-slow'];
+// Every fixed easing name (for pickers). steps(n) and cubic-bezier(a,b,c,d) are parametric extras.
 export const EASINGS: EasingName[] = [
 	'linear',
 	'ease-in',
@@ -26,10 +36,52 @@ export const EASINGS: EasingName[] = [
 	'back-out',
 	'bounce-out',
 	'elastic-out',
-	'spring',
+	...SPRING_PRESETS,
+	...GSAP_FAMILIES.flatMap((f) => (['in', 'out', 'inOut'] as const).map((d) => `${f}.${d}` as EasingName)),
 ];
+export const REVEAL_STYLES: RevealStyle[] = ['fade', 'rise', 'blur', 'scale', 'typewriter', 'mask'];
+export const THREE_ANIM_PROPERTIES: ThreeAnimProperty[] = [
+	'position.x', 'position.y', 'position.z', 'rotation.x', 'rotation.y', 'rotation.z', 'scale',
+];
+export const THREE_OBJECT_KINDS = ['box', 'sphere', 'cylinder', 'torus', 'plane', 'text', 'model'] as const;
+export const THREE_LIGHT_KINDS = ['ambient', 'directional', 'point', 'spot'] as const;
 
-const EDITABLE_TOP = ['title', 'width', 'height', 'fps', 'durationInFrames', 'background', 'items', 'order'];
+const NUM_RE = '\\s*-?(?:\\d+\\.?\\d*|\\.\\d+)\\s*';
+const BEZIER_RE = new RegExp(`^cubic-bezier\\((${NUM_RE}),(${NUM_RE}),(${NUM_RE}),(${NUM_RE})\\)$`);
+const STEPS_RE = /^steps\(\s*([1-9]\d{0,3})\s*\)$/;
+
+// Parses 'cubic-bezier(a,b,c,d)' into numbers, or null. x1/x2 must be in 0..1.
+export const parseBezier = (s: string): [number, number, number, number] | null => {
+	const m = BEZIER_RE.exec(s);
+	if (!m) return null;
+	const v = [m[1], m[2], m[3], m[4]].map(Number) as [number, number, number, number];
+	if (v.some((x) => !Number.isFinite(x)) || v[0] < 0 || v[0] > 1 || v[2] < 0 || v[2] > 1) return null;
+	return v;
+};
+export const parseSteps = (s: string): number | null => {
+	const m = STEPS_RE.exec(s);
+	return m ? Number(m[1]) : null;
+};
+export const isEasingName = (v: unknown): v is EasingName =>
+	typeof v === 'string' && (EASINGS.includes(v as EasingName) || parseSteps(v) !== null || parseBezier(v) !== null);
+const EASING_HELP =
+	"linear, ease-in, ease-out, ease-in-out, back-out, bounce-out, elastic-out, spring[-gentle|-wobbly|-stiff|-slow], " +
+	"<power1-4|expo|circ|sine|back|elastic|bounce>.<in|out|inOut>, steps(n) or cubic-bezier(a,b,c,d) with a and c in 0..1";
+
+// The frame an item starts at: marker frame + offset when fromMarker names an existing marker, else item.from.
+export const itemStart = (doc: Pick<CompositionDoc, 'markers'>, item: Pick<Item, 'from' | 'fromMarker'>): number => {
+	const fm = item.fromMarker;
+	if (fm && typeof fm.marker === 'string') {
+		const m = doc.markers && Object.prototype.hasOwnProperty.call(doc.markers, fm.marker) ? doc.markers[fm.marker] : undefined;
+		if (m && typeof m.frame === 'number' && Number.isFinite(m.frame)) {
+			const off = typeof fm.offset === 'number' && Number.isFinite(fm.offset) ? fm.offset : 0;
+			return Math.round(m.frame + off);
+		}
+	}
+	return item.from;
+};
+
+const EDITABLE_TOP = ['title', 'width', 'height', 'fps', 'durationInFrames', 'background', 'items', 'order', 'markers'];
 const UNSAFE_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
 
 // Words that cannot be slugs: server routes and Windows device names.
@@ -209,6 +261,119 @@ export const normalizeOp = (raw: unknown, index = 0): Op => {
 
 const isNum = (v: unknown) => typeof v === 'number' && Number.isFinite(v);
 const isPosInt = (v: unknown) => typeof v === 'number' && Number.isInteger(v) && v > 0;
+const isVec3 = (v: unknown) => Array.isArray(v) && v.length === 3 && v.every(isNum);
+const optStr = (o: Record<string, unknown>, k: string, at: string, errs: string[]) => {
+	if (o[k] !== undefined && typeof o[k] !== 'string') errs.push(`${at}.${k} must be a string`);
+};
+const optNum = (o: Record<string, unknown>, k: string, at: string, errs: string[]) => {
+	if (o[k] !== undefined && !isNum(o[k])) errs.push(`${at}.${k} must be a number`);
+};
+
+const validateKeyframes = (kfs: unknown, aat: string, errs: string[]) => {
+	if (!Array.isArray(kfs) || kfs.length === 0) {
+		errs.push(`${aat}.keyframes must be a non-empty array of {frame, value, easing?}`);
+		return;
+	}
+	kfs.forEach((kf: unknown, i: number) => {
+		if (!isObj(kf) || !isNum(kf.frame) || !isNum(kf.value)) {
+			errs.push(`${aat}.keyframes.${i} must be {frame: number, value: number, easing?}`);
+		} else if (kf.easing !== undefined && !isEasingName(kf.easing)) {
+			errs.push(`${aat}.keyframes.${i}.easing ${JSON.stringify(kf.easing)} is unknown; use ${EASING_HELP}`);
+		}
+	});
+};
+
+const validateReveal = (r: unknown, at: string, errs: string[]) => {
+	if (!isObj(r) || (r.by !== 'line' && r.by !== 'word' && r.by !== 'letter') || !isNum(r.stagger)) {
+		errs.push(`${at} must be {by: 'line'|'word'|'letter', stagger: <frames>, style?, duration?, easing?, from?}`);
+		return;
+	}
+	if (r.style !== undefined && !REVEAL_STYLES.includes(r.style as RevealStyle)) {
+		errs.push(`${at}.style must be one of ${REVEAL_STYLES.join(', ')}`);
+	}
+	if (r.duration !== undefined && !(isNum(r.duration) && (r.duration as number) >= 0)) errs.push(`${at}.duration must be frames >= 0`);
+	if (r.easing !== undefined && !isEasingName(r.easing)) errs.push(`${at}.easing is unknown; use ${EASING_HELP}`);
+	if (r.from !== undefined && !['start', 'center', 'end', 'random'].includes(r.from as string)) {
+		errs.push(`${at}.from must be 'start', 'center', 'end' or 'random'`);
+	}
+};
+
+export const svgPathProblem = (d: unknown): string | null => {
+	if (typeof d !== 'string' || d.trim() === '') return 'must be an SVG path string like "M 0 0 C 100 0 200 100 300 100"';
+	try {
+		const len = getLength(d);
+		if (!Number.isFinite(len)) return 'is not a valid SVG path';
+	} catch (e) {
+		return `is not a valid SVG path (${(e as Error).message})`;
+	}
+	return null;
+};
+
+const validateThree = (props: Record<string, unknown>, at: string, errs: string[]) => {
+	const cam = props.camera;
+	if (!isObj(cam) || !isVec3(cam.position)) {
+		errs.push(`${at}.camera must be {position: [x,y,z], lookAt?: [x,y,z], fov?}`);
+	} else {
+		if (cam.lookAt !== undefined && !isVec3(cam.lookAt)) errs.push(`${at}.camera.lookAt must be [x,y,z]`);
+		if (cam.fov !== undefined && !(isNum(cam.fov) && (cam.fov as number) > 0 && (cam.fov as number) < 180)) {
+			errs.push(`${at}.camera.fov must be degrees between 0 and 180`);
+		}
+	}
+	optStr(props, 'background', at, errs);
+	if (props.lights !== undefined) {
+		if (!isObj(props.lights)) {
+			errs.push(`${at}.lights must be an object keyed by light id`);
+		} else {
+			for (const [lid, l] of Object.entries(props.lights)) {
+				const lat = `${at}.lights.${lid}`;
+				if (!isObj(l) || !THREE_LIGHT_KINDS.includes(l.kind as never)) {
+					errs.push(`${lat} must be {kind: ${THREE_LIGHT_KINDS.join('|')}, color?, intensity?, position?}`);
+					continue;
+				}
+				optStr(l, 'color', lat, errs);
+				optNum(l, 'intensity', lat, errs);
+				if (l.position !== undefined && !isVec3(l.position)) errs.push(`${lat}.position must be [x,y,z]`);
+			}
+		}
+	}
+	if (!isObj(props.objects)) {
+		errs.push(`${at}.objects must be an object keyed by object id`);
+		return;
+	}
+	for (const [oid, o] of Object.entries(props.objects)) {
+		const oat = `${at}.objects.${oid}`;
+		if (!isObj(o) || !THREE_OBJECT_KINDS.includes(o.kind as never)) {
+			errs.push(`${oat} must be an object with kind one of ${THREE_OBJECT_KINDS.join(', ')}`);
+			continue;
+		}
+		if (o.kind === 'model' && (typeof o.src !== 'string' || o.src.length === 0)) {
+			errs.push(`${oat}.src is required for kind model: 'asset:<name>.glb' or an http(s) URL to a .glb/.gltf`);
+		}
+		if (o.kind === 'text' && typeof o.text !== 'string') errs.push(`${oat}.text is required for kind text`);
+		optStr(o, 'color', oat, errs);
+		optNum(o, 'metalness', oat, errs);
+		optNum(o, 'roughness', oat, errs);
+		if (o.wireframe !== undefined && typeof o.wireframe !== 'boolean') errs.push(`${oat}.wireframe must be true or false`);
+		for (const k of ['position', 'rotation']) {
+			if (o[k] !== undefined && !isVec3(o[k])) errs.push(`${oat}.${k} must be [x,y,z]`);
+		}
+		if (o.scale !== undefined && !isNum(o.scale) && !isVec3(o.scale)) errs.push(`${oat}.scale must be a number or [x,y,z]`);
+		if (o.animations !== undefined) {
+			if (!isObj(o.animations)) {
+				errs.push(`${oat}.animations must be an object keyed by animation id`);
+				continue;
+			}
+			for (const [aid, a] of Object.entries(o.animations)) {
+				const aat = `${oat}.animations.${aid}`;
+				if (!isObj(a) || !THREE_ANIM_PROPERTIES.includes(a.property as ThreeAnimProperty)) {
+					errs.push(`${aat}.property must be one of ${THREE_ANIM_PROPERTIES.join(', ')}`);
+					continue;
+				}
+				validateKeyframes(a.keyframes, aat, errs);
+			}
+		}
+	}
+};
 
 const validateItem = (key: string, item: unknown, errs: string[]) => {
 	const at = `items.${key}`;
@@ -223,6 +388,12 @@ const validateItem = (key: string, item: unknown, errs: string[]) => {
 	if (!(typeof item.from === 'number' && Number.isInteger(item.from))) errs.push(`${at}.from must be an integer frame`);
 	if (!isPosInt(item.durationInFrames)) errs.push(`${at}.durationInFrames must be a positive integer`);
 	if (item.name !== undefined && typeof item.name !== 'string') errs.push(`${at}.name must be a string`);
+	if (item.fromMarker !== undefined) {
+		const fm = item.fromMarker;
+		if (!isObj(fm) || typeof fm.marker !== 'string' || fm.marker.length === 0 || (fm.offset !== undefined && !(typeof fm.offset === 'number' && Number.isInteger(fm.offset)))) {
+			errs.push(`${at}.fromMarker must be {marker: <marker id>, offset?: <integer frames>}`);
+		}
+	}
 	const layout = item.layout;
 	if (!isObj(layout)) {
 		errs.push(`${at}.layout is required: {x, y, width, height} in composition pixels (optional rotation, scale, opacity)`);
@@ -241,11 +412,27 @@ const validateItem = (key: string, item: unknown, errs: string[]) => {
 		switch (item.type) {
 			case 'text':
 				if (typeof props.text !== 'string') errs.push(`${at}.props.text must be a string`);
-				if (props.reveal !== undefined) {
-					const r = props.reveal;
-					if (!isObj(r) || (r.by !== 'word' && r.by !== 'letter') || !isNum(r.stagger)) {
-						errs.push(`${at}.props.reveal must be {by: 'word'|'letter', stagger: <frames>}`);
-					}
+				if (props.reveal !== undefined) validateReveal(props.reveal, `${at}.props.reveal`, errs);
+				break;
+			case 'html':
+				if (typeof props.html !== 'string') errs.push(`${at}.props.html must be a string of HTML`);
+				for (const k of ['css', 'script', 'background']) optStr(props, k, `${at}.props`, errs);
+				break;
+			case 'three':
+				validateThree(props, `${at}.props`, errs);
+				break;
+			case 'code':
+				if (typeof props.code !== 'string') errs.push(`${at}.props.code must be a string`);
+				if (typeof props.language !== 'string' || props.language.length === 0) {
+					errs.push(`${at}.props.language must be a language name like 'ts', 'js', 'python', 'json', 'css', 'html'`);
+				}
+				optStr(props, 'from', `${at}.props`, errs);
+				for (const k of ['fontSize', 'transitionStart', 'transitionFrames']) optNum(props, k, `${at}.props`, errs);
+				if (props.theme !== undefined && props.theme !== 'dark' && props.theme !== 'light') {
+					errs.push(`${at}.props.theme must be 'dark' or 'light'`);
+				}
+				if (props.highlight !== undefined && !(Array.isArray(props.highlight) && props.highlight.every(isPosInt))) {
+					errs.push(`${at}.props.highlight must be an array of 1-based line numbers`);
 				}
 				break;
 			case 'image':
@@ -273,20 +460,15 @@ const validateItem = (key: string, item: unknown, errs: string[]) => {
 					errs.push(`${aat} must be {property, keyframes}`);
 					continue;
 				}
-				if (!ANIMATABLE.includes(anim.property as AnimatableProperty)) {
-					errs.push(`${aat}.property must be one of ${ANIMATABLE.join(', ')}`);
+				if (!ANIMATION_PROPERTIES.includes(anim.property as AnimatableProperty)) {
+					errs.push(`${aat}.property must be one of ${ANIMATION_PROPERTIES.join(', ')}`);
 				}
-				if (!Array.isArray(anim.keyframes) || anim.keyframes.length === 0) {
-					errs.push(`${aat}.keyframes must be a non-empty array of {frame, value, easing?}`);
-					continue;
+				if (anim.property === 'path') {
+					const pp = svgPathProblem(anim.svgPath);
+					if (pp) errs.push(`${aat}.svgPath ${pp}`);
+					if (anim.autoRotate !== undefined && typeof anim.autoRotate !== 'boolean') errs.push(`${aat}.autoRotate must be true or false`);
 				}
-				anim.keyframes.forEach((kf: unknown, i: number) => {
-					if (!isObj(kf) || !isNum(kf.frame) || !isNum(kf.value)) {
-						errs.push(`${aat}.keyframes.${i} must be {frame: number, value: number, easing?}`);
-					} else if (kf.easing !== undefined && !EASINGS.includes(kf.easing as EasingName)) {
-						errs.push(`${aat}.keyframes.${i}.easing must be one of ${EASINGS.join(', ')}`);
-					}
-				});
+				validateKeyframes(anim.keyframes, aat, errs);
 			}
 		}
 	}
@@ -305,6 +487,19 @@ export const validateDoc = (doc: unknown): string[] => {
 	if (!isNum(doc.fps) || (doc.fps as number) <= 0) errs.push('fps must be a positive number');
 	if (!isPosInt(doc.durationInFrames)) errs.push('durationInFrames must be a positive integer');
 	if (typeof doc.background !== 'string') errs.push('background must be a CSS color string');
+	if (doc.markers !== undefined) {
+		if (!isObj(doc.markers)) {
+			errs.push('markers must be an object keyed by marker id: {<id>: {frame, label?}}');
+		} else {
+			for (const [mid, m] of Object.entries(doc.markers)) {
+				if (!isObj(m) || !(typeof m.frame === 'number' && Number.isInteger(m.frame) && m.frame >= 0)) {
+					errs.push(`markers.${mid} must be {frame: <integer >= 0>, label?: string}`);
+				} else if (m.label !== undefined && typeof m.label !== 'string') {
+					errs.push(`markers.${mid}.label must be a string`);
+				}
+			}
+		}
+	}
 	if (!isObj(doc.items)) {
 		errs.push('items must be an object keyed by item id');
 		return errs;
@@ -381,6 +576,11 @@ export const applyOpInPlace = (doc: CompositionDoc, op: Op): string | null => {
 					return null;
 				}
 			} else if (path.length === 1) {
+				if (op.op === 'delete' && path[0] === 'markers') {
+					if (doc.markers === undefined) return 'delete skipped: markers does not exist';
+					delete doc.markers;
+					return null;
+				}
 				if (op.op === 'delete') throw new Error(`${path[0]} cannot be deleted`);
 				(doc as Record<string, unknown>)[path[0]] = clone(op.value);
 				return null;
@@ -606,6 +806,11 @@ export const replaceDoc = (state: DocState, newDoc: CompositionDoc, author: stri
 	const ids = new Set([...Object.keys(doc.items), ...Object.keys(state.doc.items)]);
 	for (const id of ids) {
 		if (!deepEqual(doc.items[id], state.doc.items[id])) paths.push(['items', id]);
+	}
+	const newMarkers = doc.markers ?? {};
+	const oldMarkers = state.doc.markers ?? {};
+	for (const mid of new Set([...Object.keys(newMarkers), ...Object.keys(oldMarkers)])) {
+		if (!deepEqual(newMarkers[mid], oldMarkers[mid])) paths.push(['markers', mid]);
 	}
 	const rev = state.rev + 1;
 	return {
