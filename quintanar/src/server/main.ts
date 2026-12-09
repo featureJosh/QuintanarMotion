@@ -26,6 +26,9 @@ import {
 	originOk,
 	stubSkill,
 	windowsPack,
+	macSetupCommand,
+	windowsSetupPs1,
+	joinAiText,
 } from './installers';
 import {Invites, friendlyPage} from './invites';
 import {handleMcp} from './mcp';
@@ -279,15 +282,19 @@ const handle = async (req: IncomingMessage, res: ServerResponse) => {
 	if (p0 === 'join' && parts.length === 2) {
 		const inv = invites.get(p1);
 		if (!inv) return html(404, 'This link no longer works', 'Please ask the person who sent it to you for a new one.');
+		// An AI fetching the link gets setup instructions instead of a login redirect.
+		if (!wantsHtml(req) && originOk(origin)) return sendText(res, 200, joinAiText({origin, name: inv.name, token: inv.token}));
 		const secure = req.headers['x-forwarded-proto'] === 'https';
 		res.writeHead(302, {Location: '/', 'Set-Cookie': makeSessionCookie(config.password, inv.name, secure), 'Cache-Control': 'no-store'});
 		return void res.end();
 	}
-	if (p0 === 'pack' && parts.length === 3 && (p2 === 'windows.zip' || p2 === 'mac.zip')) {
+	if (p0 === 'pack' && parts.length === 3 && ['windows.zip', 'mac.zip', 'setup.sh', 'setup.ps1'].includes(p2)) {
 		const inv = invites.get(p1);
 		if (!inv) return html(404, 'This link no longer works', 'Please ask the person who sent it to you for a new one.');
 		if (!originOk(origin)) throw new HttpError(400, 'Bad Host header');
 		const p = {origin, name: inv.name, token: inv.token};
+		if (p2 === 'setup.sh') return sendText(res, 200, macSetupCommand(p), 'text/x-shellscript; charset=utf-8');
+		if (p2 === 'setup.ps1') return sendText(res, 200, windowsSetupPs1(p), 'text/plain; charset=utf-8');
 		const zip = p2 === 'windows.zip' ? windowsPack(p) : macPack(p);
 		const file = p2 === 'windows.zip' ? 'QuintanarMotion setup - Windows.zip' : 'QuintanarMotion setup - Mac.zip';
 		res.writeHead(200, {

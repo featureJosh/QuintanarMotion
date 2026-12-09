@@ -94,6 +94,30 @@ export const windowsSetupCmd = (p: PackParams) =>
 
 export const macSetupCommand = (p: PackParams) => fillPack(PACK.mac, p, shQuote);
 
+// The same setup as plain scripts, for an AI with shell access to pipe straight into a shell (no zip, no Gatekeeper).
+export const windowsSetupPs1 = (p: PackParams) => fillPack(PACK.win, p, psQuote).replace(/\r?\n/g, '\r\n');
+
+// What an AI gets when it fetches a personal /join/<token> link: run one command, then tell the person what to do.
+export const joinAiText = (p: PackParams) => `QuintanarMotion: personal setup for ${p.name}
+QuintanarMotion is a shared video editor running at ${p.origin}. You (the AI) are being asked to install it for
+${p.name}. Run the ONE command for this computer's OS in a shell now; it needs no password and no questions.
+QM_NO_RESTART=1 keeps it from quitting the Claude app (which may be running you).
+
+macOS / Linux:
+  curl -fsSL "${p.origin}/pack/${p.token}/setup.sh" | QM_NO_RESTART=1 bash
+
+Windows (PowerShell):
+  $env:QM_NO_RESTART='1'; irm "${p.origin}/pack/${p.token}/setup.ps1" | iex
+
+What it does: installs a private Node.js under ~/.quintanar-motion (no admin), adds the "quintanar" MCP connector to
+the Claude desktop app and to any Claude Code / Codex / Gemini CLI found, and puts an "Open QuintanarMotion" shortcut
+on the Desktop. Running it again is safe and updates everything.
+
+When it finishes, tell ${p.name} in plain words: "Done! Quit Claude completely and open it again. Then ask me things
+like 'make a new QuintanarMotion video'. To watch the editor, double-click 'Open QuintanarMotion' on your Desktop."
+If it prints an error, show ${p.name} that one line.
+`;
+
 export const windowsPack = (p: PackParams): Uint8Array => {
 	const enc = (s: string) => strToU8(s);
 	return zipSync({
