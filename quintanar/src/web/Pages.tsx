@@ -203,7 +203,6 @@ export const Home: React.FC = () => {
 // ---- setup help ------------------------------------------------------------------------------
 
 export const Setup: React.FC = () => {
-	const [slug, setSlug] = useState('my-video');
 	return (
 		<div className="page">
 			<header className="home-head">
@@ -215,10 +214,9 @@ export const Setup: React.FC = () => {
 				the name you logged in with. Overlapping edits become conflicts that someone resolves in the editor.
 			</p>
 			<label className="field">
-				<span>Composition address (slug)</span>
-				<input value={slug} onChange={(e) => setSlug(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''))} />
+				<span>One line per computer; your name is filled in.</span>
 			</label>
-			<ConnectPanel slug={slug || 'my-video'} />
+			<ConnectPanel />
 			<p>
 				Each composition also has its own Connect an AI tab in the editor. The AI instructions are at <a href="/skill.md">/skill.md</a>.
 			</p>

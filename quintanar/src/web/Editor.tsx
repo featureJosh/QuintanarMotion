@@ -6,11 +6,14 @@ import {writeBundle} from './bundle';
 import {
 	CommentsPanel,
 	ConnectPanel,
+	GeneratePanel,
 	HistoryPanel,
 	PropertiesPanel,
 	RendersPanel,
 	SettingsPanel,
 } from './Panels';
+import type {KfSel} from './anim';
+import {lanesOf} from './anim';
 import type {AssetInfo, Store} from './store';
 import {Timeline} from './Timeline';
 import {
@@ -18,6 +21,8 @@ import {
 	api,
 	assetKind,
 	download,
+	fmtSeconds,
+	fmtSize,
 	genId,
 	getName,
 	navigate,
@@ -25,10 +30,29 @@ import {
 	short,
 	slugify,
 } from './util';
+import {itemStart} from '../shared/doc';
 
-type Tab = 'props' | 'comments' | 'history' | 'renders' | 'ai' | 'settings';
+type Tab = 'props' | 'comments' | 'history' | 'renders' | 'generate' | 'ai' | 'settings';
 
 // ---- asset picker --------------------------------------------------------------------
+
+const assetLine = (a: AssetInfo): string => {
+	const m = a.meta;
+	const bits: string[] = [];
+	if (m?.duration) bits.push(fmtSeconds(m.duration));
+	if (m?.width && m?.height) bits.push(`${m.width}x${m.height}`);
+	if (typeof a.size === 'number') bits.push(fmtSize(a.size));
+	return bits.join(' - ');
+};
+
+export const AssetStatusBadge: React.FC<{asset: AssetInfo}> = ({asset}) => {
+	if (asset.status === 'pending' || asset.status === 'processing') {
+		return <span className="asset-status"><span className="spinner" /> processing</span>;
+	}
+	if (asset.status === 'failed') return <span className="asset-status err" title={asset.error}>failed{asset.error ? `: ${asset.error}` : ''}</span>;
+	if (asset.status === 'unavailable') return <span className="asset-status muted" title="ffmpeg is not installed on the host">not analysed (no ffmpeg)</span>;
+	return null;
+};
 
 const AssetPicker: React.FC<{
 	kind: 'image' | 'video' | 'audio';
@@ -39,7 +63,7 @@ const AssetPicker: React.FC<{
 	onError: (m: string) => void;
 }> = ({kind, assets, upload, onPick, onClose, onError}) => {
 	const [busy, setBusy] = useState(false);
-	const list = assets.filter((a) => assetKind(a.name) === kind);
+	const list = assets.filter((a) => (a.kind && a.kind !== 'other' ? a.kind : assetKind(a.name)) === kind);
 	const accept = kind === 'image' ? 'image/*' : kind === 'video' ? 'video/*' : 'audio/*';
 	return (
 		<div className="modal-back" onMouseDown={onClose}>
@@ -48,9 +72,12 @@ const AssetPicker: React.FC<{
 				{list.length === 0 && <div className="muted">No {kind} files uploaded yet.</div>}
 				<div className="asset-list">
 					{list.map((a) => (
-						<button key={a.name} className="asset" onClick={() => onPick(a.name)}>
+						<button key={a.name} className="asset" onClick={() => onPick(a.name)} data-asset={a.name}>
 							{kind === 'image' && <img src={a.url} alt="" />}
-							<span>{a.name}</span>
+							{kind === 'video' && a.thumbsUrl && <img className="strip" src={a.thumbsUrl} alt="" />}
+							<span title={a.name}>{a.name}</span>
+							<span className="muted small-text">{assetLine(a)}</span>
+							<AssetStatusBadge asset={a} />
 						</button>
 					))}
 				</div>
@@ -138,13 +165,19 @@ export const Editor: React.FC<{store: Store; localFileName?: string}> = ({store,
 	const [histCommit, setHistCommit] = useState<string | null>(null);
 	const [toast, setToast] = useState<{text: string; error: boolean} | null>(null);
 	const [picker, setPicker] = useState<'image' | 'video' | 'audio' | null>(null);
+	const [kfSel, setKfSel] = useState<KfSel>(null);
+	const [normalize, setNormalize] = useState(true);
 	const readOnly = histDoc !== null;
 	const doc = histDoc ?? liveDoc;
+
+	useEffect(() => setKfSel(null), [selectedId]);
 
 	const say = useCallback((text: string, error = false) => {
 		setToast({text, error});
 		setTimeout(() => setToast((t) => (t && t.text === text ? null : t)), 6000);
 	}, []);
+
+	const sayError = useCallback((m: string) => say(m, true), [say]);
 
 	// ---- editing ----
 	const edit = useCallback(
@@ -165,10 +198,18 @@ export const Editor: React.FC<{store: Store; localFileName?: string}> = ({store,
 	// ---- player ----
 	const previewDoc = useMemo(() => {
 		if (!doc) return null;
-		if (!isLocal) return doc;
-		const urlOf = new Map(store.assets.map((a) => [a.name, a.url]));
+		// The preview copy swaps asset: sources for URLs the browser can play: blob URLs in
+		// local mode, the 720p proxy for videos that have one in cloud mode. The doc itself
+		// (and every server render) keeps the original 'asset:' reference.
+		const urlOf = new Map<string, string>();
+		for (const a of store.assets) {
+			if (isLocal) urlOf.set(a.name, a.url);
+			else if (a.proxyUrl && a.status === 'ready') urlOf.set(a.name, `${window.location.origin}${a.proxyUrl}`);
+		}
+		if (urlOf.size === 0) return doc;
 		const next = structuredClone(doc);
 		for (const it of Object.values(next.items)) {
+			if (!isLocal && it.type !== 'video') continue;
 			const props = it.props as {src?: unknown};
 			if (typeof props?.src === 'string' && props.src.startsWith('asset:')) {
 				const u = urlOf.get(props.src.slice(6));
@@ -215,12 +256,18 @@ export const Editor: React.FC<{store: Store; localFileName?: string}> = ({store,
 				playerRef.current?.toggle();
 			} else if (e.key === 'Delete' && selectedId) {
 				e.preventDefault();
-				removeItem(selectedId);
+				// With a keyframe selected, Delete removes that keyframe instead of the item.
+				const it = doc?.items[selectedId];
+				const lane = it && kfSel && kfSel.index >= 0 ? lanesOf(it).find((l) => l.id === kfSel.laneId) : undefined;
+				if (lane && lane.keyframes.length > 1) {
+					edit([{op: 'set', path: [...lane.path, 'keyframes'], value: lane.keyframes.filter((_, i) => i !== kfSel!.index)}], `Remove ${lane.label} keyframe`);
+					setKfSel({laneId: lane.id, index: -1});
+				} else if (!lane) removeItem(selectedId);
 			}
 		};
 		window.addEventListener('keydown', onKey);
 		return () => window.removeEventListener('keydown', onKey);
-	}, [selectedId, removeItem]);
+	}, [selectedId, removeItem, doc, kfSel, edit]);
 
 	// ---- conflict notifications ----
 	const seen = useRef<Set<string>>(new Set());
@@ -291,12 +338,48 @@ export const Editor: React.FC<{store: Store; localFileName?: string}> = ({store,
 					layout: {x: Math.round(doc.width / 2 - 200), y: Math.round(doc.height / 2 - 150), width: 400, height: 300},
 					props: {shape: 'rect', fill: '#4f8cff', radius: 24},
 				};
+			} else if (type === 'html') {
+				item = {
+					id, type, name: 'HTML', from, durationInFrames: dur,
+					layout: {x: Math.round(doc.width * 0.1), y: Math.round(doc.height * 0.25), width: Math.round(doc.width * 0.8), height: Math.round(doc.height * 0.5)},
+					props: {
+						html: '<h1>Hello</h1>',
+						css: 'h1 { margin: 0; color: #fff; font: 700 96px system-ui, sans-serif; text-align: center; animation: pop 1s ease-out both; }\n@keyframes pop { from { opacity: 0; transform: translateY(40px); } to { opacity: 1; transform: none; } }',
+					},
+				};
+			} else if (type === 'three') {
+				item = {
+					id, type, name: '3D', from, durationInFrames: dur,
+					layout: full,
+					props: {
+						camera: {position: [0, 0, 5], lookAt: [0, 0, 0], fov: 50},
+						lights: {
+							ambient: {kind: 'ambient', intensity: 0.5},
+							sun: {kind: 'directional', position: [3, 4, 5], intensity: 1.5},
+						},
+						objects: {
+							cube: {
+								kind: 'box',
+								color: '#4f8cff',
+								rotation: [20, 0, 0],
+								animations: {spin: {property: 'rotation.y', keyframes: [{frame: 0, value: 0, easing: 'linear'}, {frame: dur, value: 360}]}},
+							},
+						},
+					},
+				};
+			} else if (type === 'code') {
+				item = {
+					id, type, name: 'Code', from, durationInFrames: dur,
+					layout: {x: Math.round(doc.width * 0.1), y: Math.round(doc.height * 0.2), width: Math.round(doc.width * 0.8), height: Math.round(doc.height * 0.6)},
+					props: {code: 'const greeting = "hello";\nconsole.log(greeting);', language: 'ts', fontSize: 40, theme: 'dark'},
+				};
 			} else {
 				const src = `asset:${assetName}`;
-				const url =
-					store.assets.find((a) => a.name === assetName)?.url ??
-					(store.assetBase ? `${store.assetBase}/${encodeURIComponent(assetName ?? '')}` : undefined);
-				if (type !== 'image' && url) {
+				const entry = store.assets.find((a) => a.name === assetName);
+				const url = entry?.url ?? (store.assetBase ? `${store.assetBase}/${encodeURIComponent(assetName ?? '')}` : undefined);
+				if (type !== 'image' && entry?.meta?.duration) {
+					dur = Math.max(1, Math.round(entry.meta.duration * fps));
+				} else if (type !== 'image' && url) {
 					const secs = await probeDuration(url, type as 'video' | 'audio');
 					dur = secs ? Math.max(1, Math.round(secs * fps)) : fps * 5;
 				} else if (type === 'image') dur = Math.max(1, Math.min(fps * 5, doc.durationInFrames - from));
@@ -384,7 +467,7 @@ export const Editor: React.FC<{store: Store; localFileName?: string}> = ({store,
 	const selected = selectedId ? doc.items[selectedId] ?? null : null;
 	const tabs: [Tab, string][] = isLocal
 		? [['props', 'Properties'], ['comments', 'Comments'], ['settings', 'Composition']]
-		: [['props', 'Properties'], ['comments', 'Comments'], ['history', 'History'], ['renders', 'Renders'], ['settings', 'Composition'], ['ai', 'Connect an AI']];
+		: [['props', 'Properties'], ['comments', 'Comments'], ['history', 'History'], ['renders', 'Renders'], ['generate', 'Generate'], ['settings', 'Composition'], ['ai', 'Connect an AI']];
 	const openComments = store.comments.filter((c) => !c.resolved).length;
 
 	return (
@@ -409,7 +492,7 @@ export const Editor: React.FC<{store: Store; localFileName?: string}> = ({store,
 						<>
 							<a className="button" href={`/api/c/${encodeURIComponent(store.slug as string)}/export`} download>Save to this device</a>
 							<button className="primary" onClick={() => {
-								store.startRender().then(() => setTab('renders')).catch((e: Error) => say(e.message, true));
+								store.startRender(normalize).then(() => setTab('renders')).catch((e: Error) => say(e.message, true));
 							}}>Render</button>
 						</>
 					)}
@@ -431,6 +514,9 @@ export const Editor: React.FC<{store: Store; localFileName?: string}> = ({store,
 						<span className="muted">Add</span>
 						<button disabled={readOnly} onClick={() => addItem('text')}>Text</button>
 						<button disabled={readOnly} onClick={() => addItem('shape')}>Shape</button>
+						<button disabled={readOnly} onClick={() => addItem('html')}>HTML</button>
+						<button disabled={readOnly} onClick={() => addItem('three')}>3D</button>
+						<button disabled={readOnly} onClick={() => addItem('code')}>Code</button>
 						<button disabled={readOnly} onClick={() => setPicker('image')}>Image</button>
 						<button disabled={readOnly} onClick={() => setPicker('video')}>Video</button>
 						<button disabled={readOnly} onClick={() => setPicker('audio')}>Audio</button>
@@ -457,13 +543,21 @@ export const Editor: React.FC<{store: Store; localFileName?: string}> = ({store,
 						selectedId={selectedId}
 						frame={frame}
 						readOnly={readOnly}
+						assets={store.assets}
+						kfSel={kfSel}
+						onKfSel={setKfSel}
+						onEdit={edit}
 						onSelect={setSelectedId}
 						onSeek={seek}
 						onCommit={(id, from, dur) => {
 							const it = doc.items[id];
 							const label = it?.name || id;
 							const ops: Op[] = [];
-							if (it && from !== it.from) ops.push({op: 'set', path: ['items', id, 'from'], value: from});
+							const mk = it?.fromMarker ? doc.markers?.[it.fromMarker.marker] : undefined;
+							if (it && mk && from !== itemStart(doc, it)) {
+								// The item follows a marker: moving it changes the offset, not the start frame.
+								ops.push({op: 'set', path: ['items', id, 'fromMarker', 'offset'], value: from - mk.frame});
+							} else if (it && from !== it.from) ops.push({op: 'set', path: ['items', id, 'from'], value: from});
 							if (it && dur !== it.durationInFrames) ops.push({op: 'set', path: ['items', id, 'durationInFrames'], value: dur});
 							edit(ops, `Move ${label} on the timeline`);
 						}}
@@ -479,7 +573,7 @@ export const Editor: React.FC<{store: Store; localFileName?: string}> = ({store,
 					</div>
 					<div className="panel">
 						{tab === 'props' && (
-							<PropertiesPanel item={selected} doc={doc} frame={frame} assets={store.assets} disabled={readOnly} edit={edit} onDelete={() => selected && removeItem(selected.id)} />
+							<PropertiesPanel item={selected} doc={doc} frame={frame} assets={store.assets} disabled={readOnly} edit={edit} onDelete={() => selected && removeItem(selected.id)} sel={kfSel} onSel={setKfSel} />
 						)}
 						{tab === 'comments' && (
 							<CommentsPanel
@@ -504,10 +598,11 @@ export const Editor: React.FC<{store: Store; localFileName?: string}> = ({store,
 							/>
 						)}
 						{tab === 'renders' && store.slug && (
-							<RendersPanel slug={store.slug} jobs={store.jobs} canRender onStart={() => store.startRender().catch((e: Error) => say(e.message, true))} />
+							<RendersPanel slug={store.slug} jobs={store.jobs} normalize={normalize} onNormalize={setNormalize} canRender onStart={() => store.startRender(normalize).catch((e: Error) => say(e.message, true))} />
 						)}
 						{tab === 'settings' && <SettingsPanel doc={doc} disabled={readOnly} edit={edit} />}
-						{tab === 'ai' && store.slug && <ConnectPanel slug={store.slug} />}
+						{tab === 'generate' && store.slug && <GeneratePanel jobs={store.bridgeJobs} onError={sayError} />}
+						{tab === 'ai' && store.slug && <ConnectPanel />}
 					</div>
 					{isLocal && (
 						<div className="local-note">

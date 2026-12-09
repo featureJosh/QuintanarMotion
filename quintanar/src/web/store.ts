@@ -1,18 +1,22 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import type {
+	AnyServerEvent,
+	AssetEntry,
+	BridgeJob,
 	Comment,
 	CompositionDoc,
 	Conflict,
 	EditResult,
 	Op,
-	RenderJob,
-	ServerEvent,
+	RenderJobInfo,
 } from '../shared/types';
 import type {LocalBundle} from './bundle';
 import {applyOpsLocal} from './localdoc';
 import {api, genId, getName} from './util';
 
-export type AssetInfo = {name: string; url: string};
+// An asset as the web app sees it: always name + url; the rest comes from the
+// server's FFmpeg pipeline (cloud mode only).
+export type AssetInfo = {name: string; url: string} & Partial<Omit<AssetEntry, 'name' | 'url'>>;
 
 export type Store = {
 	mode: 'cloud' | 'local';
@@ -25,7 +29,8 @@ export type Store = {
 	conflicts: Conflict[];
 	comments: Comment[];
 	users: string[];
-	jobs: RenderJob[];
+	jobs: RenderJobInfo[];
+	bridgeJobs: BridgeJob[];
 	assets: AssetInfo[];
 	assetBase: string;
 	// Local mode only: raw asset bytes for saving.
@@ -37,16 +42,27 @@ export type Store = {
 	replyComment: (id: string, text: string) => Promise<void>;
 	resolveComment: (id: string) => Promise<void>;
 	resolveConflict: (id: string, choice: 'current' | 'proposed') => Promise<void>;
-	startRender: () => Promise<void>;
+	startRender: (normalize?: boolean) => Promise<void>;
 };
 
-const assetName = (a: unknown): string | null => {
-	if (typeof a === 'string') return a;
-	if (a && typeof a === 'object') {
-		const n = (a as {name?: unknown; file?: unknown}).name ?? (a as {file?: unknown}).file;
-		if (typeof n === 'string') return n;
+const toAssets = (list: unknown, assetBase: string): AssetInfo[] => {
+	const arr = Array.isArray(list)
+		? list
+		: list && typeof list === 'object' && Array.isArray((list as {assets?: unknown}).assets)
+			? (list as {assets: unknown[]}).assets
+			: [];
+	const out: AssetInfo[] = [];
+	for (const a of arr) {
+		if (typeof a === 'string') {
+			out.push({name: a, url: `${assetBase}/${encodeURIComponent(a)}`});
+		} else if (a && typeof a === 'object') {
+			const o = a as Partial<AssetEntry> & {file?: string};
+			const name = o.name ?? o.file;
+			if (typeof name !== 'string') continue;
+			out.push({...o, name, url: typeof o.url === 'string' ? o.url : `${assetBase}/${encodeURIComponent(name)}`});
+		}
 	}
-	return null;
+	return out;
 };
 
 // ---- cloud ------------------------------------------------------------------------
@@ -59,7 +75,8 @@ export const useCloudStore = (slug: string): Store => {
 	const [conflicts, setConflicts] = useState<Conflict[]>([]);
 	const [comments, setComments] = useState<Comment[]>([]);
 	const [users, setUsers] = useState<string[]>([]);
-	const [jobs, setJobs] = useState<RenderJob[]>([]);
+	const [jobs, setJobs] = useState<RenderJobInfo[]>([]);
+	const [bridgeJobs, setBridgeJobs] = useState<BridgeJob[]>([]);
 	const [assets, setAssets] = useState<AssetInfo[]>([]);
 	const revRef = useRef(0);
 	const base = `/api/c/${encodeURIComponent(slug)}`;
@@ -76,13 +93,7 @@ export const useCloudStore = (slug: string): Store => {
 	const refreshAssets = useCallback(async () => {
 		try {
 			const list = await api<unknown>(`${base}/assets`);
-			const arr = Array.isArray(list)
-				? list
-				: list && typeof list === 'object' && Array.isArray((list as {assets?: unknown}).assets)
-					? (list as {assets: unknown[]}).assets
-					: [];
-			const names = arr.map(assetName).filter((n): n is string => !!n);
-			setAssets(names.map((n) => ({name: n, url: `${assetBase}/${encodeURIComponent(n)}`})));
+			setAssets(toAssets(list, assetBase));
 		} catch {
 			// ignore
 		}
@@ -101,7 +112,8 @@ export const useCloudStore = (slug: string): Store => {
 		refetch().catch((e: Error) => !closed && setError(e.message));
 		api<Comment[]>(`${base}/comments`).then((c) => !closed && Array.isArray(c) && setComments(c)).catch(() => undefined);
 		api<Conflict[]>(`${base}/conflicts`).then((c) => !closed && Array.isArray(c) && setConflicts(c)).catch(() => undefined);
-		api<RenderJob[]>('/api/renders')
+		setBridgeJobs([]);
+		api<RenderJobInfo[]>('/api/renders')
 			.then((j) => !closed && Array.isArray(j) && setJobs(j.filter((x) => x.slug === slug)))
 			.catch(() => undefined);
 		refreshAssets();
@@ -110,9 +122,9 @@ export const useCloudStore = (slug: string): Store => {
 		es.onopen = () => setConnected(true);
 		es.onerror = () => setConnected(false);
 		es.onmessage = (m) => {
-			let ev: ServerEvent;
+			let ev: AnyServerEvent;
 			try {
-				ev = JSON.parse(m.data) as ServerEvent;
+				ev = JSON.parse(m.data) as AnyServerEvent;
 			} catch {
 				return;
 			}
@@ -133,7 +145,18 @@ export const useCloudStore = (slug: string): Store => {
 					if (ev.job.slug === slug) {
 						setJobs((prev) => {
 							const rest = prev.filter((j) => j.id !== ev.job.id);
-							return [ev.job, ...rest];
+							return [ev.job as RenderJobInfo, ...rest];
+						});
+					}
+					break;
+				case 'assets':
+					setAssets(toAssets(ev.assets, assetBase));
+					break;
+				case 'bridge':
+					if (!ev.job.slug || ev.job.slug === slug) {
+						setBridgeJobs((prev) => {
+							const rest = prev.filter((j) => j.id !== ev.job.id);
+							return [ev.job, ...rest].slice(0, 30);
 						});
 					}
 					break;
@@ -143,7 +166,7 @@ export const useCloudStore = (slug: string): Store => {
 			closed = true;
 			es.close();
 		};
-	}, [slug, base, refetch, applyDoc, refreshAssets]);
+	}, [slug, base, assetBase, refetch, applyDoc, refreshAssets]);
 
 	const edit = useCallback(
 		async (ops: Op[], message: string) => {
@@ -204,8 +227,8 @@ export const useCloudStore = (slug: string): Store => {
 		},
 		[base, refetch],
 	);
-	const startRender = useCallback(async () => {
-		const job = await api<RenderJob>(`${base}/render`, {json: {}});
+	const startRender = useCallback(async (normalize = true) => {
+		const job = await api<RenderJobInfo>(`${base}/render`, {json: {normalize}});
 		if (job && job.id) setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
 	}, [base]);
 
@@ -221,6 +244,7 @@ export const useCloudStore = (slug: string): Store => {
 		comments,
 		users,
 		jobs,
+		bridgeJobs,
 		assets,
 		assetBase,
 		localAssets: {},
@@ -360,6 +384,7 @@ export const useLocalStore = (bundle: LocalBundle): Store => {
 		comments,
 		users: [],
 		jobs: [],
+		bridgeJobs: [],
 		assets,
 		assetBase: '',
 		localAssets: rawAssets,

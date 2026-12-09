@@ -39,7 +39,10 @@ export const TextField: React.FC<{
 	multiline?: boolean;
 	disabled?: boolean;
 	placeholder?: string;
-}> = ({label, value, onCommit, multiline, disabled, placeholder}) => {
+	mono?: boolean;
+	rows?: number;
+	hint?: string;
+}> = ({label, value, onCommit, multiline, disabled, placeholder, mono, rows, hint}) => {
 	const shown = value ?? '';
 	const [draft, setDraft] = useState(shown);
 	useEffect(() => setDraft(shown), [shown]);
@@ -51,7 +54,9 @@ export const TextField: React.FC<{
 			<span>{label}</span>
 			{multiline ? (
 				<textarea
-					rows={3}
+					rows={rows ?? 3}
+					className={mono ? 'mono' : undefined}
+					spellCheck={mono ? false : undefined}
 					value={draft}
 					disabled={disabled}
 					placeholder={placeholder}
@@ -69,7 +74,48 @@ export const TextField: React.FC<{
 					onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
 				/>
 			)}
+			{hint && <span className="hint">{hint}</span>}
 		</label>
+	);
+};
+
+export const CheckField: React.FC<{
+	label: string;
+	value: boolean;
+	onCommit: (b: boolean) => void;
+	disabled?: boolean;
+}> = ({label, value, onCommit, disabled}) => (
+	<label className="check">
+		<input type="checkbox" checked={value} disabled={disabled} onChange={(e) => onCommit(e.target.checked)} /> {label}
+	</label>
+);
+
+// Three numbers on one row (x y z).
+export const VecField: React.FC<{
+	label: string;
+	value: [number, number, number] | undefined;
+	fallback: [number, number, number];
+	onCommit: (v: [number, number, number]) => void;
+	step?: number;
+	disabled?: boolean;
+}> = ({label, value, fallback, onCommit, step = 0.1, disabled}) => {
+	const v = value ?? fallback;
+	return (
+		<div className="field wide">
+			<span>{label}</span>
+			<div className="vec">
+				{(['x', 'y', 'z'] as const).map((axis, i) => (
+					<NumField
+						key={axis}
+						label={axis}
+						value={v[i]}
+						step={step}
+						disabled={disabled}
+						onCommit={(n) => onCommit(v.map((x, j) => (j === i ? n : x)) as [number, number, number])}
+					/>
+				))}
+			</div>
+		</div>
 	);
 };
 

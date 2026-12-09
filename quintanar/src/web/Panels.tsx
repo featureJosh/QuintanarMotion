@@ -1,110 +1,34 @@
-import React, {useEffect, useState} from 'react';
+import React, {useCallback, useEffect, useState} from 'react';
+import {ANIMATION_PROPERTIES, itemStart} from '../shared/doc';
 import type {
-	Animation,
-	AnimatableProperty,
+	BridgeJob,
+	BridgesInfo,
+	ClientVersionInfo,
+	CodeProps,
 	Comment,
 	CompositionDoc,
-	EasingName,
 	HistoryEntry,
+	HtmlProps,
 	Item,
 	Op,
-	RenderJob,
+	RenderJobInfo,
+	TextReveal,
+	ThreeProps,
 } from '../shared/types';
+import {AnimationsSection, type AnimLike} from './Animations';
+import type {KfSel} from './anim';
+import {CodeEditor, HtmlEditor, RevealEditor, ThreeEditor} from './ItemEditors';
 import {ColorField, CopyBox, NumField, SelectField, TextField} from './Fields';
-import {api, fmtFrames, genId, getName, getPassword} from './util';
+import {api, fmtFrames, getName, getPassword} from './util';
 import type {AssetInfo} from './store';
 
 type Edit = (ops: Op[], message: string) => void;
 
-const EASINGS: EasingName[] = [
-	'linear',
-	'ease-in',
-	'ease-out',
-	'ease-in-out',
-	'back-out',
-	'bounce-out',
-	'elastic-out',
-	'spring',
-];
-const PROPS: AnimatableProperty[] = ['x', 'y', 'scale', 'rotation', 'opacity', 'blur'];
 const GENERIC_FONTS = ['Inter', 'Roboto', 'Poppins', 'Montserrat', 'Open Sans', 'Lato', 'Oswald', 'Playfair Display', 'Bebas Neue', 'Arial', 'Georgia', 'Courier New'];
+const DEFAULT_PATH = 'M 100 100 C 500 100 700 500 1100 500';
+const TYPE_TITLES: Record<string, string> = {three: '3D scene', html: 'HTML', code: 'Code'};
 
 // ---- properties -----------------------------------------------------------------
-
-const AnimationEditor: React.FC<{
-	item: Item;
-	animId: string;
-	anim: Animation;
-	disabled: boolean;
-	edit: Edit;
-}> = ({item, animId, anim, disabled, edit}) => {
-	const path = ['items', item.id, 'animations', animId];
-	const label = item.name || item.id;
-	const save = (a: Animation, msg: string) => edit([{op: 'set', path, value: a}], `${msg} on ${label}`);
-	const kfs = Array.isArray(anim.keyframes) ? anim.keyframes : [];
-	return (
-		<div className="anim">
-			<div className="row between">
-				<SelectField
-					label="Property"
-					value={anim.property}
-					options={PROPS}
-					disabled={disabled}
-					onCommit={(p) => save({...anim, property: p as AnimatableProperty}, `Animate ${p}`)}
-				/>
-				<button
-					className="danger small"
-					disabled={disabled}
-					onClick={() => edit([{op: 'delete', path}], `Remove ${anim.property} animation from ${label}`)}
-				>
-					Remove
-				</button>
-			</div>
-			{kfs.map((k, i) => (
-				<div className="kf" key={i}>
-					<NumField
-						label="Frame"
-						value={k.frame}
-						disabled={disabled}
-						onCommit={(n) => save({...anim, keyframes: kfs.map((x, j) => (j === i ? {...x, frame: Math.max(0, Math.round(n))} : x))}, 'Move keyframe')}
-					/>
-					<NumField
-						label="Value"
-						value={k.value}
-						step={0.1}
-						disabled={disabled}
-						onCommit={(n) => save({...anim, keyframes: kfs.map((x, j) => (j === i ? {...x, value: n} : x))}, 'Change keyframe value')}
-					/>
-					<SelectField
-						label="Easing"
-						value={k.easing ?? 'ease-in-out'}
-						options={EASINGS}
-						disabled={disabled}
-						onCommit={(s) => save({...anim, keyframes: kfs.map((x, j) => (j === i ? {...x, easing: s as EasingName} : x))}, 'Change easing')}
-					/>
-					<button
-						className="small"
-						disabled={disabled || kfs.length <= 1}
-						title="Remove keyframe"
-						onClick={() => save({...anim, keyframes: kfs.filter((_, j) => j !== i)}, 'Remove keyframe')}
-					>
-						x
-					</button>
-				</div>
-			))}
-			<button
-				className="small"
-				disabled={disabled}
-				onClick={() => {
-					const last = kfs[kfs.length - 1];
-					save({...anim, keyframes: [...kfs, {frame: (last?.frame ?? 0) + 15, value: last?.value ?? 0, easing: 'ease-in-out'}]}, 'Add keyframe');
-				}}
-			>
-				+ keyframe
-			</button>
-		</div>
-	);
-};
 
 export const PropertiesPanel: React.FC<{
 	item: Item | null;
@@ -114,18 +38,37 @@ export const PropertiesPanel: React.FC<{
 	disabled: boolean;
 	edit: Edit;
 	onDelete: () => void;
-}> = ({item, doc, assets, disabled, edit, onDelete}) => {
+	sel: KfSel;
+	onSel: (s: KfSel) => void;
+}> = ({item, doc, assets, disabled, edit, onDelete, sel, onSel}) => {
 	if (!item) return <div className="muted pad">Select an item in the timeline or add one with the Add buttons.</div>;
 	const label = item.name || item.id;
 	const setp = (path: string[], value: unknown, what: string) =>
 		edit([{op: 'set', path: ['items', item.id, ...path], value}], `Set ${what} of ${label}`);
 	const idx = doc.order.indexOf(item.id);
-	const anims = item.animations ?? {};
 	const p = item.props as Record<string, unknown>;
 	const L = item.layout;
 	const num = (k: string) => (typeof p[k] === 'number' ? (p[k] as number) : undefined);
 	const str = (k: string) => (typeof p[k] === 'string' ? (p[k] as string) : undefined);
 	const srcKind = item.type === 'image' ? 'image' : item.type === 'video' ? 'video' : 'audio';
+	const markers = Object.entries(doc.markers ?? {});
+	const fm = item.fromMarker;
+	const markerOk = !!fm && !!doc.markers && Object.prototype.hasOwnProperty.call(doc.markers, fm.marker);
+	const start = itemStart(doc, item);
+
+	const defaultAnim = (property: string): AnimLike => {
+		const kf = (a: number, b: number): AnimLike['keyframes'] => [{frame: 0, value: a, easing: 'power2.out'}, {frame: 20, value: b}];
+		switch (property) {
+			case 'x': return {property, keyframes: kf(L.x - 200, L.x)};
+			case 'y': return {property, keyframes: kf(L.y + 120, L.y)};
+			case 'scale': return {property, keyframes: kf(0, L.scale ?? 1)};
+			case 'rotation': return {property, keyframes: kf(-45, L.rotation ?? 0)};
+			case 'blur': return {property, keyframes: kf(20, 0)};
+			case 'path': return {property, svgPath: DEFAULT_PATH, keyframes: [{frame: 0, value: 0, easing: 'ease-in-out'}, {frame: 60, value: 1}]};
+			default: return {property, keyframes: kf(0, L.opacity ?? 1)};
+		}
+	};
+
 	return (
 		<div className="props">
 			<div className="row between">
@@ -143,6 +86,28 @@ export const PropertiesPanel: React.FC<{
 				<NumField label="Start frame" value={item.from} disabled={disabled} onCommit={(n) => setp(['from'], Math.max(0, Math.round(n)), 'start')} />
 				<NumField label="Duration (frames)" value={item.durationInFrames} disabled={disabled} onCommit={(n) => setp(['durationInFrames'], Math.max(1, Math.round(n)), 'duration')} />
 			</div>
+			<div className="grid2">
+				<label className="field">
+					<span>Start at marker</span>
+					<select
+						value={fm?.marker ?? ''}
+						disabled={disabled}
+						onChange={(e) =>
+							e.target.value === ''
+								? edit([{op: 'delete', path: ['items', item.id, 'fromMarker']}], `Stop ${label} following a marker`)
+								: setp(['fromMarker'], {marker: e.target.value, offset: fm?.offset ?? 0}, 'start marker')
+						}
+					>
+						<option value="">(none: use start frame)</option>
+						{fm && !markerOk && <option value={fm.marker}>{fm.marker} (missing)</option>}
+						{markers.map(([id, m]) => <option key={id} value={id}>{`${m.label || id} (frame ${m.frame})`}</option>)}
+					</select>
+				</label>
+				{fm && (
+					<NumField label="Offset (frames)" value={fm.offset} fallback={0} disabled={disabled} onCommit={(n) => setp(['fromMarker', 'offset'], Math.round(n), 'marker offset')} />
+				)}
+			</div>
+			{fm && <div className="muted small-text">{markerOk ? `Starts at frame ${start} (the marker's frame plus the offset). The start frame above is ignored.` : 'That marker no longer exists, so the start frame above is used.'}</div>}
 
 			{item.type !== 'audio' && (
 				<>
@@ -159,7 +124,7 @@ export const PropertiesPanel: React.FC<{
 				</>
 			)}
 
-			<h4>{item.type[0].toUpperCase() + item.type.slice(1)}</h4>
+			<h4>{TYPE_TITLES[item.type] ?? item.type[0].toUpperCase() + item.type.slice(1)}</h4>
 			{item.type === 'text' && (
 				<>
 					<TextField label="Text" multiline value={str('text')} disabled={disabled} onCommit={(s) => setp(['props', 'text'], s, 'text')} />
@@ -182,22 +147,7 @@ export const PropertiesPanel: React.FC<{
 						<SelectField label="Align" value={str('align') ?? 'left'} options={['left', 'center', 'right']} disabled={disabled} onCommit={(s) => setp(['props', 'align'], s, 'alignment')} />
 					</div>
 					<ColorField label="Color" value={str('color') ?? '#ffffff'} disabled={disabled} onCommit={(s) => setp(['props', 'color'], s, 'color')} />
-					<div className="grid2">
-						<SelectField
-							label="Reveal"
-							value={(p.reveal as {by?: string} | undefined)?.by ?? 'none'}
-							options={['none', 'word', 'letter']}
-							disabled={disabled}
-							onCommit={(s) =>
-								s === 'none'
-									? edit([{op: 'delete', path: ['items', item.id, 'props', 'reveal']}], `Remove reveal from ${label}`)
-									: setp(['props', 'reveal'], {by: s, stagger: (p.reveal as {stagger?: number} | undefined)?.stagger ?? 4}, 'reveal')
-							}
-						/>
-						{p.reveal ? (
-							<NumField label="Stagger (frames)" value={(p.reveal as {stagger: number}).stagger} disabled={disabled} onCommit={(n) => setp(['props', 'reveal'], {by: (p.reveal as {by: string}).by, stagger: Math.max(0, n)}, 'reveal stagger')} />
-						) : null}
-					</div>
+					<RevealEditor item={item} reveal={p.reveal as TextReveal | undefined} disabled={disabled} edit={edit} />
 				</>
 			)}
 			{item.type === 'shape' && (
@@ -237,26 +187,43 @@ export const PropertiesPanel: React.FC<{
 					)}
 				</>
 			)}
+			{item.type === 'html' && <HtmlEditor item={item} props={item.props as HtmlProps} disabled={disabled} edit={edit} />}
+			{item.type === 'code' && <CodeEditor item={item} props={item.props as CodeProps} disabled={disabled} edit={edit} />}
+			{item.type === 'three' && (
+				<ThreeEditor
+					item={item}
+					props={item.props as ThreeProps}
+					disabled={disabled}
+					edit={edit}
+					sel={sel}
+					onSel={onSel}
+					assetNames={assets.filter((a) => /\.(glb|gltf)$/i.test(a.name)).map((a) => a.name)}
+				/>
+			)}
 
 			{item.type !== 'audio' && (
 				<>
 					<h4>Animations</h4>
-					<div className="muted small-text">Keyframe frames are relative to the item start. Animated values override the layout.</div>
-					{Object.entries(anims).map(([id, a]) => (
-						<AnimationEditor key={id} item={item} animId={id} anim={a} disabled={disabled} edit={edit} />
-					))}
-					<button
+					<div className="muted small-text">
+						Keyframe frames are relative to the item start. Animated values override the layout. Select an item to see its lanes in the timeline: drag a diamond to retime it, double-click a lane to add a keyframe.
+					</div>
+					<AnimationsSection
+						item={item}
+						base={['items', item.id, 'animations']}
+						anims={(item.animations ?? {}) as Record<string, AnimLike>}
+						properties={ANIMATION_PROPERTIES}
+						laneIdOf={(aid) => `a:${aid}`}
+						labelOf={(_aid, a) => `${a.property} of ${label}`}
+						makeDefault={defaultAnim}
+						sel={sel}
+						onSel={onSel}
 						disabled={disabled}
-						onClick={() => {
-							const prop: AnimatableProperty = 'opacity';
-							const v = L.opacity ?? 1;
-							const a: Animation = {property: prop, keyframes: [{frame: 0, value: 0, easing: 'ease-out'}, {frame: 20, value: v}]};
-							edit([{op: 'set', path: ['items', item.id, 'animations', genId('anim')], value: a}], `Add animation to ${label}`);
-						}}
-					>
-						+ Add animation
-					</button>
+						edit={edit}
+					/>
 				</>
+			)}
+			{item.type === 'three' && (
+				<div className="muted small-text">Animations of 3D objects are edited inside each object above and appear as lanes in the timeline too.</div>
 			)}
 		</div>
 	);
@@ -432,56 +399,164 @@ export const HistoryPanel: React.FC<{
 
 // ---- renders -----------------------------------------------------------------------------------
 
-export const RendersPanel: React.FC<{slug: string; jobs: RenderJob[]; onStart: () => void; canRender: boolean}> = ({slug, jobs, onStart, canRender}) => (
+const lufs = (n: number | undefined) => (typeof n === 'number' ? n.toFixed(1) : '?');
+
+const LoudnessLine: React.FC<{job: RenderJobInfo}> = ({job}) => {
+	const l = job.loudness;
+	if (!l) return job.normalize === false ? <div className="muted small-text">Loudness normalization was off.</div> : null;
+	if (l.applied) {
+		return (
+			<div className="small-text">
+				Loudness: {lufs(l.measured?.I)} LUFS before, {lufs(l.output?.I ?? l.target.I)} LUFS after (target {l.target.I} LUFS
+				{typeof l.output?.TP === 'number' ? `, true peak ${lufs(l.output.TP)} dB` : ''}).
+			</div>
+		);
+	}
+	return <div className="muted small-text">Not normalized{l.skipped ? `: ${l.skipped}` : ''}.</div>;
+};
+
+export const RendersPanel: React.FC<{
+	slug: string;
+	jobs: RenderJobInfo[];
+	normalize: boolean;
+	onNormalize: (b: boolean) => void;
+	onStart: () => void;
+	canRender: boolean;
+}> = ({slug, jobs, normalize, onNormalize, onStart, canRender}) => (
 	<div className="renders pad">
 		<button className="primary" disabled={!canRender} onClick={onStart}>Render MP4</button>
+		<label className="check">
+			<input type="checkbox" checked={normalize} onChange={(e) => onNormalize(e.target.checked)} /> Normalize loudness to -14 LUFS
+		</label>
 		{!canRender && <div className="muted small-text">Rendering needs the cloud copy. Use Save to cloud first.</div>}
 		{jobs.length === 0 && <div className="muted">No renders yet.</div>}
 		{jobs.map((j) => (
 			<div key={j.id} className="job">
 				<div className="row between">
-					<strong>{j.status}</strong>
+					<strong>{j.status === 'rendering' && j.phase === 'normalizing' ? 'normalizing audio' : j.status}</strong>
 					<span className="muted small-text">{j.requestedBy} - {new Date(j.createdAt).toLocaleTimeString()}</span>
 				</div>
 				{(j.status === 'queued' || j.status === 'rendering') && (
 					<div className="progress"><div style={{width: `${Math.round(Math.max(0, Math.min(1, j.progress)) * 100)}%`}} /></div>
 				)}
 				{j.status === 'failed' && <div className="err">{j.error ?? 'Render failed'}</div>}
-				{j.status === 'done' && j.file && (
-					<a href={`/c/${encodeURIComponent(slug)}/renders/${encodeURIComponent(j.file)}`} download>
-						Download {j.file}
-					</a>
+				{j.status === 'done' && (
+					<>
+						{j.file && (
+							<a href={`/c/${encodeURIComponent(slug)}/renders/${encodeURIComponent(j.file)}`} download>
+								Download {j.file}
+							</a>
+						)}
+						<LoudnessLine job={j} />
+					</>
 				)}
 			</div>
 		))}
 	</div>
 );
 
+// ---- generate (ComfyUI + Blender bridges) ---------------------------------------------------------
+
+const Dot: React.FC<{on: boolean}> = ({on}) => <span className={'conn ' + (on ? 'on' : 'off')} style={{marginLeft: 0, marginRight: 6, display: 'inline-block'}} />;
+
+export const GeneratePanel: React.FC<{jobs: BridgeJob[]; onError: (m: string) => void}> = ({jobs, onError}) => {
+	const [info, setInfo] = useState<BridgesInfo | null>(null);
+	const [busy, setBusy] = useState(false);
+	const load = useCallback(() => {
+		setBusy(true);
+		api<BridgesInfo>('/api/bridges')
+			.then(setInfo)
+			.catch((e: Error) => onError(e.message))
+			.finally(() => setBusy(false));
+	}, [onError]);
+	useEffect(load, []); // eslint-disable-line react-hooks/exhaustive-deps
+	return (
+		<div className="generate pad">
+			<div className="row between">
+				<strong>Generate</strong>
+				<button className="small" disabled={busy} onClick={load}>{busy ? 'Checking...' : 'Refresh'}</button>
+			</div>
+			{info && (
+				<>
+					<h4>ComfyUI</h4>
+					<div><Dot on={info.comfy.reachable} />{info.comfy.reachable ? 'Running' : 'Not running'} <span className="muted small-text">{info.comfy.url}</span></div>
+					<div className="muted small-text">{info.comfy.message}</div>
+					{info.comfy.workflows.map((w) => (
+						<div className="subcard" key={w.id}>
+							<div className="row between">
+								<strong>{w.title}</strong>
+								<span className={w.ready ? 'ok small-text' : 'err small-text'}>{w.ready ? 'ready' : 'not ready'}</span>
+							</div>
+							<div className="muted small-text">{w.kind} from {w.input}. {w.description}</div>
+							{!w.ready && w.missing.length > 0 && <div className="err small-text">Missing: {w.missing.join(', ')}</div>}
+						</div>
+					))}
+					<h4>Blender</h4>
+					<div><Dot on={info.blender.reachable} />{info.blender.reachable ? 'Connected' : 'Not connected'} <span className="muted small-text">port {info.blender.port}</span></div>
+					<div className="muted small-text">{info.blender.message}</div>
+				</>
+			)}
+			{!info && !busy && <div className="muted">Could not read the bridge status.</div>}
+			<p className="muted small-text">
+				Generation is done by asking your AI: it calls the generate_image and generate_video tools (ComfyUI) or the blender_* tools on this server, and the result
+				lands in this composition's assets. There is no generate button here because the server has no web route for it.
+			</p>
+			<h4>Live jobs</h4>
+			{jobs.length === 0 && <div className="muted small-text">No ComfyUI or Blender jobs for this composition yet. They show up here as they run.</div>}
+			{jobs.map((j) => (
+				<div className="job" key={j.id}>
+					<div className="row between">
+						<strong>{j.status === 'running' || j.status === 'queued' ? <span className="spinner" /> : null}{j.what}</strong>
+						<span className="muted small-text">{j.status}</span>
+					</div>
+					<div className="muted small-text">{j.bridge} - {j.requestedBy} - {new Date(j.createdAt).toLocaleTimeString()}</div>
+					{j.asset && <div className="small-text">Result: {j.asset}</div>}
+					{j.error && <div className="err small-text">{j.error}</div>}
+				</div>
+			))}
+		</div>
+	);
+};
+
 // ---- connect an AI --------------------------------------------------------------------------------
 
-export const ConnectPanel: React.FC<{slug: string}> = ({slug}) => {
+export const ConnectPanel: React.FC = () => {
 	const [fill, setFill] = useState(false);
+	const [info, setInfo] = useState<ClientVersionInfo | null>(null);
+	const [err, setErr] = useState('');
+	useEffect(() => {
+		api<ClientVersionInfo>('/client-version').then(setInfo).catch((e: Error) => setErr(e.message));
+	}, []);
 	const stored = getPassword();
 	const name = getName() || 'YourName';
-	const pw = fill && stored ? stored : '<password>';
-	const origin = `${window.location.protocol}//${window.location.host}`;
-	const url = `${origin}/${slug}/mcp?user=${encodeURIComponent(name)}`;
-	const claude = `claude mcp add --transport http quintanar-${slug} "${url}" --header "Authorization: Bearer ${pw}"`;
-	const codex = `codex mcp add quintanar-${slug} --url "${url}&key=${pw}"`;
-	const gemini = `gemini mcp add --transport http quintanar-${slug} "${url}" -H "Authorization: Bearer ${pw}"`;
+	const withName = (line: string) => {
+		const l = line.replace('<YourName>', encodeURIComponent(name));
+		// The installer asks for the password unless key= is in the address.
+		return fill && stored ? l.replace(/(install\.(?:ps1|sh)\?[^"]*)"/, `$1&key=${encodeURIComponent(stored)}"`) : l;
+	};
 	return (
 		<div className="connect pad">
-			<p>Run one of these in a terminal on the computer where your AI runs. It can then read and edit this composition as <strong>{name}</strong>.</p>
+			<p>
+				Run one line in a terminal on the computer where your AI runs. It sets up Claude Code, Codex CLI and Gemini CLI for every composition here, as <strong>{name}</strong>.
+			</p>
 			<label className="check">
 				<input type="checkbox" checked={fill} disabled={!stored} onChange={(e) => setFill(e.target.checked)} /> Fill in my password
 				{!stored && <span className="muted"> (log in again in this tab to enable)</span>}
 			</label>
-			<h4>Claude Code</h4>
-			<CopyBox text={claude} />
-			<h4>Codex CLI</h4>
-			<CopyBox text={codex} />
-			<h4>Gemini CLI</h4>
-			<CopyBox text={gemini} />
+			<div className="muted small-text">{fill ? 'The password is in the line below: do not share it.' : 'The installer asks for the password (it is not in the line).'}</div>
+			{err && <div className="err">{err}</div>}
+			{info && (
+				<>
+					<h4>Windows (PowerShell)</h4>
+					<CopyBox text={withName(info.install.windows)} />
+					<h4>macOS / Linux</h4>
+					<CopyBox text={withName(info.install.unix)} />
+					<p className="small-text">
+						Running the same line again updates your setup. The AI's instructions always come live from this server, so they need no update on your side.
+					</p>
+					<p className="muted small-text">Installer {info.installerVersion}, app {info.appVersion}.</p>
+				</>
+			)}
 			<p className="muted small-text">
 				claude.ai web connectors need HTTPS, so they cannot use a plain http address. The CLIs and desktop apps can.
 			</p>

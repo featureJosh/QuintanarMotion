@@ -1,4 +1,5 @@
 import {useEffect, useState} from 'react';
+import type {WaveformData} from '../shared/types';
 
 // ---- api -------------------------------------------------------------------
 
@@ -137,6 +138,49 @@ export const fmtFrames = (frame: number, fps: number): string => {
 	const m = Math.floor(s / 60);
 	const sec = (s % 60).toFixed(2).padStart(5, '0');
 	return `${m}:${sec}`;
+};
+
+export const fmtSize = (bytes: number): string => {
+	if (!Number.isFinite(bytes)) return '';
+	if (bytes < 1024) return `${bytes} B`;
+	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+	if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+	return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
+};
+
+export const fmtSeconds = (s: number): string => {
+	const m = Math.floor(s / 60);
+	return `${m}:${(s % 60).toFixed(1).padStart(4, '0')}`;
+};
+
+// Waveform peaks (assets/.wave) fetched once per url.
+const waveCache = new Map<string, WaveformData>();
+export const useWave = (url: string | undefined): WaveformData | null => {
+	const [data, setData] = useState<WaveformData | null>(url ? waveCache.get(url) ?? null : null);
+	useEffect(() => {
+		if (!url) {
+			setData(null);
+			return;
+		}
+		const hit = waveCache.get(url);
+		if (hit) {
+			setData(hit);
+			return;
+		}
+		let dead = false;
+		api<WaveformData>(url)
+			.then((w) => {
+				if (w && Array.isArray(w.peaks) && w.peaks.length > 0) {
+					waveCache.set(url, w);
+					if (!dead) setData(w);
+				}
+			})
+			.catch(() => undefined);
+		return () => {
+			dead = true;
+		};
+	}, [url]);
+	return data;
 };
 
 export const short = (v: unknown): string => {
