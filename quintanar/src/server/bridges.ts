@@ -17,7 +17,7 @@ import {HttpError, newId, type Store} from './store';
 export const WORKFLOW_DIR = path.join(APP_ROOT, 'workflows');
 export const COMFY_DOWN = 'ComfyUI is not running on the host; ask the host owner to start it.';
 export const BLENDER_DOWN =
-	'Blender is not running on the host (or its blender-mcp addon server is not started); ask the host owner to open Blender and click "Connect to MCP server" in the BlenderMCP panel.';
+	'Blender is not running on the host (or its blender-mcp addon server is not started); call blender_start (takes about 20 s), or ask the host owner to open Blender and click "Connect to MCP server" in the BlenderMCP panel.';
 
 export class BridgeUnavailable extends HttpError {
 	constructor(message: string) {
@@ -439,6 +439,21 @@ export class BlenderBridge {
 		} catch (e) {
 			return {reachable: false, port: this.port, message: e instanceof BridgeUnavailable ? BLENDER_DOWN : (e as Error).message};
 		}
+	}
+
+	// Starts Blender (minimized GUI + the addon's server) through scripts/start-blender.ps1 unless it already answers; takes ~20 s.
+	async start(): Promise<BlenderStatus> {
+		const before = await this.status();
+		if (before.reachable) return {...before, message: 'Blender was already running.'};
+		if (process.platform !== 'win32') return {...before, message: `${BLENDER_DOWN} (blender_start only works on the Windows host.)`};
+		const script = path.join(APP_ROOT, 'scripts', 'start-blender.ps1');
+		try {
+			await runOk('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script], {timeoutMs: 90000});
+		} catch (e) {
+			return {...before, message: `Could not start Blender: ${(e as Error).message}`};
+		}
+		const after = await this.status();
+		return after.reachable ? {...after, message: 'Blender started (minimized) and its addon server is running.'} : after;
 	}
 
 	sceneInfo() {

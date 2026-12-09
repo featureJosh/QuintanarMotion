@@ -382,6 +382,12 @@ const buildServer = (ctx: Ctx) => {
 		return text(`${s.message} (port ${s.port})`);
 	});
 
+	tool('blender_start', {}, async () => {
+		needName();
+		const s = await bridges.blender.start();
+		return text(`${s.message} (port ${s.port})`);
+	});
+
 	tool('blender_scene_info', {}, async () => json(await bridges.blender.sceneInfo()));
 
 	tool('blender_run_python', {code: z.string().describe('Python using bpy; print() what you want back')}, async (a) => {
