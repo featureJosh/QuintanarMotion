@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {strToU8, zipSync} from 'fflate';
 import {cleanName} from './auth';
 import {APP_ROOT} from './config';
 
@@ -41,7 +42,71 @@ const fill = (tpl: string, p: Params, quote: (s: string) => string) =>
 		.replaceAll("'__QM_DRY__'", quote(p.dry ? '1' : ''));
 
 // PowerShell single-quoted string: ' doubles. The script is served with CRLF line ends for Windows.
-export const installPs1 = (p: Params) => fill(TEMPLATES.ps1, p, (s) => `'${s.replace(/['‘’‚‛]/g, "''")}'`).replace(/\n/g, '\r\n');
-
 // POSIX sh single-quoted string: ' becomes '\''.
-export const installSh = (p: Params) => fill(TEMPLATES.sh, p, (s) => `'${s.replace(/'/g, `'\\''`)}'`);
+const shQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+const psQuote = (s: string) => `'${s.replace(/['‘’‚‛]/g, "''")}'`;
+export const installPs1 = (p: Params) => fill(TEMPLATES.ps1, p, psQuote).replace(/\n/g, '\r\n');
+export const installSh = (p: Params) => fill(TEMPLATES.sh, p, shQuote);
+
+// ---- Claude Desktop connector and one-click invite packs --------------------------------------
+// /client/bridge.mjs is the stdio->HTTP MCP bridge Claude Desktop runs. BRIDGE_VERSION (hash of the served file, LF)
+// is in /client-version; the bridge compares it at start and replaces itself when the server has a newer one.
+
+const PACK = {
+	bridge: read('bridge.mjs'),
+	win: read('setup-windows.ps1'),
+	mac: read('setup-mac.command'),
+	readmeWin: read('README-windows.txt'),
+	readmeMac: read('README-mac.txt'),
+};
+
+export const bridgeScript = () => PACK.bridge;
+export const BRIDGE_VERSION = crypto.createHash('sha256').update(PACK.bridge).digest('hex').slice(0, 10);
+
+type PackParams = {origin: string; name: string; token: string};
+
+const fillPack = (tpl: string, p: PackParams, quote: (s: string) => string) =>
+	tpl.replaceAll("'__QM_ORIGIN__'", quote(p.origin)).replaceAll("'__QM_USER__'", quote(p.name)).replaceAll("'__QM_KEY__'", quote(p.token));
+
+const xmlEsc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+const joinUrl = (p: PackParams) => `${p.origin}/join/${p.token}`;
+
+export const webloc = (url: string) =>
+	`<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n` +
+	`<plist version="1.0">\n<dict>\n\t<key>URL</key>\n\t<string>${xmlEsc(url)}</string>\n</dict>\n</plist>\n`;
+
+// The .cmd runs the PowerShell part below the #QMPS marker line from its own file, so the pack needs nothing else.
+export const windowsSetupCmd = (p: PackParams) =>
+	[
+		'@echo off',
+		'title QuintanarMotion setup',
+		'set "QM_SELF=%~f0"',
+		`powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$t=[IO.File]::ReadAllText($env:QM_SELF); $i=$t.IndexOf('#'+'QMPS'); & ([scriptblock]::Create($t.Substring($i)))"`,
+		'echo.',
+		'pause',
+		'exit /b',
+		'#QMPS',
+		fillPack(PACK.win, p, psQuote),
+	]
+		.join('\n')
+		.replace(/\r?\n/g, '\r\n');
+
+export const macSetupCommand = (p: PackParams) => fillPack(PACK.mac, p, shQuote);
+
+export const windowsPack = (p: PackParams): Uint8Array => {
+	const enc = (s: string) => strToU8(s);
+	return zipSync({
+		'Set up QuintanarMotion.cmd': enc(windowsSetupCmd(p)),
+		'Open QuintanarMotion.url': enc(`[InternetShortcut]\r\nURL=${joinUrl(p)}\r\n`),
+		'README - Windows.txt': enc(PACK.readmeWin.replace(/\n/g, '\r\n')),
+	});
+};
+
+export const macPack = (p: PackParams): Uint8Array =>
+	zipSync({
+		// os 3 = Unix, so the mode bits (rwxr-xr-x, regular file) survive Archive Utility.
+		'Set up QuintanarMotion.command': [strToU8(macSetupCommand(p)), {os: 3, attrs: (0o100755 << 16) >>> 0}],
+		'Open QuintanarMotion.webloc': [strToU8(webloc(joinUrl(p))), {os: 3, attrs: (0o100644 << 16) >>> 0}],
+		'README - Mac.txt': [strToU8(PACK.readmeMac), {os: 3, attrs: (0o100644 << 16) >>> 0}],
+	});

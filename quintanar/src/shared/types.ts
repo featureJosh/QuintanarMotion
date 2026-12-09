@@ -447,5 +447,6 @@ export type ClientVersionInfo = {
 	appVersion: string;
 	installerVersion: string; // changes when the installers or the stub skill change
 	guideVersion: string; // changes when the live guide changes
+	bridgeVersion: string; // hash of /client/bridge.mjs (the Claude Desktop connector updates itself when it differs)
 	install: {windows: string; unix: string}; // one-liners with <YourName>
 };

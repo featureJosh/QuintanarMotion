@@ -125,14 +125,14 @@ save the result into the composition's assets (then the FFmpeg pipeline runs). I
 call generate_status with that jobId later. Sizes and frame counts are rounded to what the model needs (LTX-Video: frames
 8n+1, size multiple of 32; Wan 2.1: frames 4n+1, 16 fps). Video models want long, concrete prompts (subject, motion, camera,
 light). Generation can take minutes; tell the user.
-Blender on the host (blender-mcp addon): blender_status, blender_scene_info, blender_run_python (bpy code; print() output is
+Blender on the host (blender-mcp addon): blender_status, blender_start (starts it, ~20 s), blender_scene_info, blender_run_python (bpy code; print() output is
 returned), blender_render_to_asset (renders the current scene, a still PNG or the frame range as MP4, into the assets).
 If a bridge is not running the tool says so: tell the user to ask the host owner to start it. Never try to install anything.`;
 
 const TOOLS_GUIDE = `Tools: get_guide, list_compositions, create_composition, get_composition, edit_composition, preview_frame, render_video,
 render_status, list_comments, add_comment, reply_comment, resolve_comment, list_conflicts, resolve_conflict, history,
 restore_version (ask the user first), list_assets, upload_asset, export_link (.qmotion download), import_composition,
-generate_status, generate_image, generate_video, blender_status, blender_scene_info, blender_run_python, blender_render_to_asset.
+generate_status, generate_image, generate_video, blender_status, blender_start, blender_scene_info, blender_run_python, blender_render_to_asset.
 Every tool takes slug (defaults to the composition of the endpoint when you connected to /<slug>/mcp).`;
 
 const guideMarkdown = (origin: string) => `# QuintanarMotion guide
@@ -216,8 +216,15 @@ export const clientNotice = (origin: string, clientVersion: string | undefined, 
 };
 
 // MCP `instructions` sent at initialize.
+// The opening is for the person in a chat app (e.g. Claude Desktop) who may not be technical: plain words first.
 export const mcpInstructions = (o: {origin: string; name: string; slug: string | null; installerVersion: string}) =>
-	`QuintanarMotion: a shared, self-hosted video editor (Remotion) at ${o.origin}. People and AIs edit the same compositions together.\n` +
+	`QuintanarMotion is the family's shared video editor at ${o.origin}. You are helping ${o.name}, who may not be technical: ` +
+	`answer in plain, friendly words, never ask them to type commands, and keep technical details (revs, ops, slugs) out of your replies unless they ask.\n` +
+	`Things they can ask you for: show their videos (list_compositions, then preview_frame for a picture), start a new video, ` +
+	`change text, colors, timing or animations, add pictures, clips or music (upload_asset), make images or short clips with AI (generate_image / generate_video), ` +
+	`read and answer comments, and make the finished MP4 (render_video; give them the download link). To open the editor in a browser they double-click ` +
+	`"Open QuintanarMotion" on their Desktop, or go to ${o.origin}. Others may be editing at the same time; if two edits clash, explain both choices simply and let them pick.\n` +
+	`\nFor you (the AI): a shared, self-hosted video editor (Remotion). People and AIs edit the same compositions together.\n` +
 	(o.slug ? `This endpoint is for composition "${o.slug}" (slug arguments default to it).\n` : 'Pass slug to the tools (list_compositions shows them).\n') +
 	`You are editing as "${o.name}".\n` +
 	`Before working, call get_guide (pass client_version if your quintanar-motion skill gives one) and follow it; it is the current guide (version ${GUIDE_VERSION}).\n` +
@@ -259,6 +266,7 @@ export const TOOL_TEXT = {
 		"Generate a short video clip with ComfyUI on the host (LTX-Video or Wan 2.1) and save it into the composition's assets; from_asset animates an existing image (or a video's first frame). " +
 		'Returns the asset name, or a job id for generate_status when it takes longer than "wait" seconds. Frames/size are rounded to what the model needs. Use long, concrete prompts.',
 	blender_status: 'Is Blender (with the blender-mcp addon) running on the host? With jobId: the state of a blender_render_to_asset job.',
+	blender_start: 'Start Blender on the host (minimized, with the blender-mcp addon server) when blender_status says it is not running. Takes about 20 s; does nothing if it already runs.',
 	blender_scene_info: 'Summary of the open Blender scene (objects, materials, ...), as JSON from the blender-mcp addon.',
 	blender_run_python: 'Run Blender Python (bpy) code in the open Blender on the host. Returns what the code print()s. Use it to build or change the scene.',
 	blender_render_to_asset:

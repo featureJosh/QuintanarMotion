@@ -16,7 +16,18 @@ import {
 import {APP_ROOT, APP_VERSION, loadConfig} from './config';
 import {Bridges} from './bridges';
 import {EventHub} from './events';
-import {INSTALLER_VERSION, installPs1, installSh, originOk, stubSkill} from './installers';
+import {
+	BRIDGE_VERSION,
+	INSTALLER_VERSION,
+	bridgeScript,
+	installPs1,
+	installSh,
+	macPack,
+	originOk,
+	stubSkill,
+	windowsPack,
+} from './installers';
+import {Invites, friendlyPage} from './invites';
 import {handleMcp} from './mcp';
 import {MediaService, derivedFileOk} from './media';
 import {RenderService} from './render';
@@ -30,6 +41,7 @@ let boundPort = config.port;
 const render = new RenderService(store, hub, () => boundPort, config.renderConcurrency);
 const media = new MediaService(store, hub);
 const bridges = new Bridges(store, hub, config.comfyUrl, config.blenderPort);
+const invites = new Invites(path.join(path.dirname(config.dataDir), 'invites.json'));
 
 const WEB_DIR = path.join(APP_ROOT, 'dist', 'web');
 const MAX_JSON = 32 * 1024 * 1024;
@@ -224,9 +236,13 @@ const handle = async (req: IncomingMessage, res: ServerResponse) => {
 		throw new HttpError(400, 'Bad URL');
 	}
 	const method = req.method ?? 'GET';
-	const id = identify(req, url, config.password);
+	let id = identify(req, url, config.password);
+	// An invite token works as the key too (the one-click setup uses it); the name is always the invite's.
+	const viaInvite = !id.authenticated ? invites.fromRequest(req, url) : null;
+	if (viaInvite) id = {authenticated: true, name: viaInvite.name};
 	const origin = originOf(req);
 	const [p0, p1, p2, p3, p4] = parts;
+	const html = (status: number, title: string, body: string) => sendText(res, status, friendlyPage(title, body), 'text/html; charset=utf-8');
 
 	// Public
 	if (parts.length === 0) {
@@ -247,8 +263,40 @@ const handle = async (req: IncomingMessage, res: ServerResponse) => {
 		return sendText(res, 200, p0 === 'install.ps1' ? installPs1(params) : installSh(params));
 	}
 	if (p0 === 'client-version' && parts.length === 1) {
-		const info: ClientVersionInfo = {appVersion: APP_VERSION, installerVersion: INSTALLER_VERSION, guideVersion: GUIDE_VERSION, install: installLines(origin)};
+		const info: ClientVersionInfo = {
+			appVersion: APP_VERSION,
+			installerVersion: INSTALLER_VERSION,
+			guideVersion: GUIDE_VERSION,
+			bridgeVersion: BRIDGE_VERSION,
+			install: installLines(origin),
+		};
 		return sendJson(res, 200, info);
+	}
+	if (p0 === 'client' && p1 === 'bridge.mjs' && parts.length === 2) return sendText(res, 200, bridgeScript(), 'text/javascript; charset=utf-8');
+
+	// Invite links: /join/<token> logs the browser in as the invite's name; /pack/<token>/<windows|mac>.zip is the
+	// one-click setup with the server address, name and token baked in. The token is the only credential needed.
+	if (p0 === 'join' && parts.length === 2) {
+		const inv = invites.get(p1);
+		if (!inv) return html(404, 'This link no longer works', 'Please ask the person who sent it to you for a new one.');
+		const secure = req.headers['x-forwarded-proto'] === 'https';
+		res.writeHead(302, {Location: '/', 'Set-Cookie': makeSessionCookie(config.password, inv.name, secure), 'Cache-Control': 'no-store'});
+		return void res.end();
+	}
+	if (p0 === 'pack' && parts.length === 3 && (p2 === 'windows.zip' || p2 === 'mac.zip')) {
+		const inv = invites.get(p1);
+		if (!inv) return html(404, 'This link no longer works', 'Please ask the person who sent it to you for a new one.');
+		if (!originOk(origin)) throw new HttpError(400, 'Bad Host header');
+		const p = {origin, name: inv.name, token: inv.token};
+		const zip = p2 === 'windows.zip' ? windowsPack(p) : macPack(p);
+		const file = p2 === 'windows.zip' ? 'QuintanarMotion setup - Windows.zip' : 'QuintanarMotion setup - Mac.zip';
+		res.writeHead(200, {
+			'Content-Type': 'application/zip',
+			'Content-Disposition': `attachment; filename="${file}"`,
+			'Content-Length': String(zip.byteLength),
+			'Cache-Control': 'no-store',
+		});
+		return void res.end(Buffer.from(zip));
 	}
 	if (p0 === 'setup.txt' && parts.length === 1) return sendText(res, 200, setupText(origin));
 	if (p0 === 'setup' && parts.length === 1) return wantsHtml(req) ? serveApp(req, res) : sendText(res, 200, setupText(origin));
@@ -292,6 +340,20 @@ const handle = async (req: IncomingMessage, res: ServerResponse) => {
 			return sendJson(res, 200, {ok: true, name: id.name});
 		}
 		requireAuth(id);
+		if (p1 === 'invites') {
+			// Only password holders manage invites (not people who are in through an invite themselves).
+			if (viaInvite) throw new HttpError(403, 'Only someone with the editor password can manage invites.');
+			if (parts.length === 2 && method === 'GET') return sendJson(res, 200, invites.all());
+			if (parts.length === 2 && method === 'POST') {
+				const name = cleanName((await readJsonBody(req)).name);
+				if (!name) throw new HttpError(400, 'name is required (the name the invited person edits as)');
+				return sendJson(res, 201, invites.create(name));
+			}
+			if (parts.length === 3 && method === 'DELETE') {
+				invites.revoke(p2);
+				return sendJson(res, 200, {ok: true});
+			}
+		}
 		if (p1 === 'bridges' && parts.length === 2 && method === 'GET') return sendJson(res, 200, await bridges.info());
 		if (p1 === 'compositions' && parts.length === 2) {
 			if (method === 'GET') return sendJson(res, 200, await store.list());

@@ -57,8 +57,147 @@ const PRESETS: [string, number, number][] = [
 	['1080x1080 (square)', 1080, 1080],
 ];
 
+// ---- invites -----------------------------------------------------------------------------
+
+type InviteInfo = {token: string; name: string; createdAt: string};
+
+const CopyButton: React.FC<{text: string}> = ({text}) => {
+	const [done, setDone] = useState(false);
+	return (
+		<button
+			className="small"
+			onClick={() => {
+				navigator.clipboard
+					?.writeText(text)
+					.then(() => {
+						setDone(true);
+						setTimeout(() => setDone(false), 1500);
+					})
+					.catch(() => window.prompt('Copy this link', text));
+			}}
+		>
+			{done ? 'Copied' : 'Copy link'}
+		</button>
+	);
+};
+
+const InviteLinks: React.FC<{invite: InviteInfo}> = ({invite}) => {
+	const link = `${window.location.origin}/join/${invite.token}`;
+	return (
+		<div className="invite-links">
+			<div className="row wrap">
+				<input className="invite-url" readOnly value={link} onFocus={(e) => e.target.select()} />
+				<CopyButton text={link} />
+			</div>
+			<div className="row wrap">
+				<a className="button" href={`/pack/${invite.token}/windows.zip`}>Download for Windows</a>
+				<a className="button" href={`/pack/${invite.token}/mac.zip`}>Download for Mac</a>
+			</div>
+		</div>
+	);
+};
+
+// Invites are only for people with the editor password; someone who joined through an invite gets a 403 and sees nothing.
+const InviteCard: React.FC = () => {
+	const [list, setList] = useState<InviteInfo[] | null>(null);
+	const [hidden, setHidden] = useState(false);
+	const [name, setNm] = useState('');
+	const [fresh, setFresh] = useState<InviteInfo | null>(null);
+	const [err, setErr] = useState('');
+	const [busy, setBusy] = useState(false);
+	const load = () =>
+		api<InviteInfo[]>('/api/invites')
+			.then((l) => setList(Array.isArray(l) ? l : []))
+			.catch((e) => (e instanceof ApiError && e.status === 403 ? setHidden(true) : setErr((e as Error).message)));
+	useEffect(() => {
+		load();
+	}, []);
+	if (hidden) return null;
+	const create = async (e: React.FormEvent) => {
+		e.preventDefault();
+		setBusy(true);
+		setErr('');
+		try {
+			const inv = await api<InviteInfo>('/api/invites', {json: {name: name.trim()}});
+			setFresh(inv);
+			setNm('');
+			load();
+		} catch (e2) {
+			setErr((e2 as Error).message);
+		} finally {
+			setBusy(false);
+		}
+	};
+	const revoke = async (inv: InviteInfo) => {
+		if (!window.confirm(`Turn off the invite for ${inv.name}? Their link and their Claude setup stop working.`)) return;
+		try {
+			await api(`/api/invites/${encodeURIComponent(inv.token)}`, {method: 'DELETE'});
+			if (fresh?.token === inv.token) setFresh(null);
+			load();
+		} catch (e) {
+			setErr((e as Error).message);
+		}
+	};
+	return (
+		<section>
+			<h2>Invite someone</h2>
+			<div className="card invite-card">
+				<p className="small-text">
+					Make a personal link for someone. They need no password: the link opens the editor for them, and the download sets up the Claude app on
+					their computer with one double-click. Send them the link and the download for their computer.
+				</p>
+				<form className="row wrap" onSubmit={create}>
+					<label className="field">
+						<span>Their name (shown on their edits)</span>
+						<input value={name} onChange={(e) => setNm(e.target.value)} placeholder="Bob" />
+					</label>
+					<button className="primary" type="submit" disabled={busy || !name.trim()}>Create invite</button>
+				</form>
+				{err && <div className="err">{err}</div>}
+				{fresh && (
+					<div className="invite-fresh">
+						<strong>Invite for {fresh.name}</strong>
+						<InviteLinks invite={fresh} />
+						<p className="muted small-text">
+							On a Mac, the first time, they Control-click "Set up QuintanarMotion" and choose Open (the download includes a short how-to).
+						</p>
+					</div>
+				)}
+				{list && list.length > 0 && (
+					<details className="invite-list">
+						<summary>Existing invites ({list.length})</summary>
+						{list.map((inv) => (
+							<div key={inv.token} className="invite-row">
+								<div className="row between">
+									<span>
+										<strong>{inv.name}</strong> <span className="muted small-text">since {new Date(inv.createdAt).toLocaleDateString()}</span>
+									</span>
+									<button className="danger small" onClick={() => revoke(inv)}>Revoke</button>
+								</div>
+								<InviteLinks invite={inv} />
+							</div>
+						))}
+					</details>
+				)}
+			</div>
+		</section>
+	);
+};
+
 export const Home: React.FC = () => {
 	const [list, setList] = useState<CompositionSummary[] | null>(null);
+	const [me, setMe] = useState(getName());
+	// People who came in through an invite link have a session cookie but no stored name yet.
+	useEffect(() => {
+		api<{name: string; authenticated: boolean}>('/api/me')
+			.then((s) => {
+				if (s.authenticated && s.name && s.name !== 'anonymous' && s.name !== getName()) {
+					setName(s.name);
+					setMe(s.name);
+				}
+			})
+			.catch(() => undefined);
+	}, []);
 	const [err, setErr] = useState('');
 	const [slug, setSlug] = useState('');
 	const [title, setTitle] = useState('');
@@ -144,7 +283,7 @@ export const Home: React.FC = () => {
 		<div className="page">
 			<header className="home-head">
 				<h1>QuintanarMotion</h1>
-				<span className="muted">Signed in as {getName() || 'unknown'}</span>
+				<span className="muted">Signed in as {me || 'unknown'}</span>
 				<a href="/setup" onClick={(e) => {e.preventDefault(); navigate('/setup');}}>Connect an AI</a>
 			</header>
 			{err && <div className="err pad" onClick={() => setErr('')}>{err}</div>}
@@ -196,6 +335,7 @@ export const Home: React.FC = () => {
 				</div>
 				<p className="muted small-text">Opening from this device keeps the file in your browser: nothing is uploaded, and no one else can edit it.</p>
 			</section>
+			<InviteCard />
 		</div>
 	);
 };

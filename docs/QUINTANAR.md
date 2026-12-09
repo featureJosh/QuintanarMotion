@@ -32,10 +32,12 @@ quintanar/
                    text.ts       the live AI guide, MCP instructions + tool descriptions, setup pages (single source)
                    media.ts      FFmpeg upload pipeline (meta, proxy, thumbs, wave); ffmpeg.ts wraps the binaries
                    bridges.ts    ComfyUI + Blender bridges and their jobs
-                   installers.ts serves the AI client installers and the stub skill
+                   installers.ts serves the AI client installers, the stub skill, the Desktop bridge and invite packs
+                   invites.ts    invite tokens (invites.json) and the friendly "link no longer works" page
   src/remotion/    Remotion entry: registerRoot -> composition 'Quintanar' that draws a CompositionDoc
   src/web/         Browser app (React + @remotion/player), bundled with esbuild into dist/web
-  skill/           templates the installers use: install.ps1, install.sh, SKILL.md (the stub skill)
+  skill/           templates the installers use: install.ps1, install.sh, SKILL.md (the stub skill); bridge.mjs (Claude
+                   Desktop connector), setup-windows.ps1, setup-mac.command, README-*.txt (invite packs)
   workflows/       ComfyUI workflow templates (API format + a "_quintanar" header)
 ```
 
@@ -77,7 +79,8 @@ An `EditRequest` carries `baseRev`, the rev the editor last read. Each op touche
 
 - Password from config. Accepted as `Authorization: Bearer <password>`, the `qm_session` cookie (set by `POST /api/login {password, name}`), or a `key=<password>` query parameter (for clients that cannot send headers).
 - Name: from the session cookie, the `X-Quintanar-User` header, or the `user=<name>` query parameter. Required for edits; `anonymous` is rejected for edits with a message saying how to pass a name.
-- `/skill.md`, `/skill-stub.md`, `/setup.txt`, `/install.ps1`, `/install.sh`, `/client-version`, `/health` and the login page need no password and contain no secrets (an installer only contains a password when the caller put `key=` in its own URL).
+- `/skill.md`, `/skill-stub.md`, `/setup.txt`, `/install.ps1`, `/install.sh`, `/client-version`, `/client/bridge.mjs`, `/health` and the login page need no password and contain no secrets (an installer only contains a password when the caller put `key=` in its own URL).
+- Invites: an invite token (see "Invites and one-click setup") is accepted wherever the password is (Bearer or `key=`); the name is then always the invite's name. Invite management (`/api/invites`) refuses invite-token callers (403) but not browser sessions, so someone who joined through a link can manage invites too.
 
 ## HTTP API
 
@@ -87,7 +90,11 @@ An `EditRequest` carries `baseRev`, the rev the editor last read. Each op touche
 | `GET /skill.md` | The full live AI guide (markdown, same text as the `get_guide` MCP tool) |
 | `GET /skill-stub.md` | The stub skill the installers write (points the AI at `get_guide`) |
 | `GET /install.ps1?user=&key=&dry=1` , `GET /install.sh?...` | AI client installers (see "AI client setup"); `user`, `key`, `dry` are optional and baked in |
-| `GET /client-version` | `ClientVersionInfo {appVersion, installerVersion, guideVersion, install:{windows, unix}}` (one-liners with `<YourName>`) |
+| `GET /client-version` | `ClientVersionInfo {appVersion, installerVersion, guideVersion, bridgeVersion, install:{windows, unix}}` (one-liners with `<YourName>`) |
+| `GET /client/bridge.mjs` | The Claude Desktop connector (stdio -> HTTP MCP bridge), public, no secrets |
+| `GET /api/invites` , `POST /api/invites {name}` , `DELETE /api/invites/:token` | list / create (201 `{token, name, createdAt}`) / revoke invites (auth; not with an invite token) |
+| `GET /join/:token` | Sets the `qm_session` cookie for the invite's name (as `POST /api/login` would) and redirects to `/`; unknown token -> friendly 404 page |
+| `GET /pack/:token/windows.zip` , `GET /pack/:token/mac.zip` | One-click setup pack for that invite, built on the fly; the origin comes from the request's Host header |
 | `GET /api/check` | 200 `{ok:true, name}` with a valid password (name from `user=`/header), else 401. Used by the installers |
 | `GET /api/bridges` | `BridgesInfo {comfy: ComfyStatus, blender: BlenderStatus}` (auth) |
 | `GET /health` | `{ok:true, version}` |
@@ -121,11 +128,13 @@ Errors are JSON `{error: "<readable message>"}` with 400 (bad input / rejected b
 
 Streamable HTTP MCP at `/mcp` (all compositions) and `/:slug/mcp` (tools default to that composition). Same auth; name via `user=` or header.
 
-Tools: `get_guide` (the full live guide + its version; `client_version` arg, see below), `list_compositions`, `create_composition`, `get_composition` (doc + rev + open conflicts + unresolved comments + a short schema reminder), `edit_composition` (EditRequest; the reply states rev, applied ops, conflicts, and what to do about conflicts), `preview_frame` (returns a PNG image), `render_video` (`normalize?`), `render_status` (with loudness), `list_comments`, `add_comment`, `reply_comment`, `resolve_comment`, `list_conflicts`, `resolve_conflict`, `history`, `restore_version`, `list_assets` (one line per file with kind, duration in seconds and in frames at the composition fps, size, fps, audio yes/no, codec, status, then the JSON), `upload_asset` (from a URL or base64), `export_link` (download URL for the `.qmotion`), `import_composition` (from a URL or base64), `generate_status`, `generate_image`, `generate_video`, `blender_status`, `blender_scene_info`, `blender_run_python`, `blender_render_to_asset`.
+Tools: `get_guide` (the full live guide + its version; `client_version` arg, see below), `list_compositions`, `create_composition`, `get_composition` (doc + rev + open conflicts + unresolved comments + a short schema reminder), `edit_composition` (EditRequest; the reply states rev, applied ops, conflicts, and what to do about conflicts), `preview_frame` (returns a PNG image), `render_video` (`normalize?`), `render_status` (with loudness), `list_comments`, `add_comment`, `reply_comment`, `resolve_comment`, `list_conflicts`, `resolve_conflict`, `history`, `restore_version`, `list_assets` (one line per file with kind, duration in seconds and in frames at the composition fps, size, fps, audio yes/no, codec, status, then the JSON), `upload_asset` (from a URL or base64), `export_link` (download URL for the `.qmotion`), `import_composition` (from a URL or base64), `generate_status`, `generate_image`, `generate_video`, `blender_status`, `blender_start`, `blender_scene_info`, `blender_run_python`, `blender_render_to_asset`.
 
 The MCP `instructions` (sent at initialize) and every tool description are built per request from `src/server/text.ts`, so a server update reaches every AI at its next session. The instructions say who the AI edits as, which composition the endpoint defaults to, and to call `get_guide` first.
 
-claude.ai web connectors need HTTPS, so they cannot use the raw IP address; the CLIs and desktop apps can.
+claude.ai web connectors need HTTPS, so they cannot use the raw IP address; the CLIs can, and Claude Desktop can through the local bridge (see "Invites and one-click setup").
+
+The `instructions` open with a plain-language part for the person in a chat app (who they are helping, answer simply, never ask them to type commands, what they can ask for, how to open the editor), followed by the technical part for the AI.
 
 ## AI client setup and updates
 
@@ -153,6 +162,31 @@ The installer (templates in `quintanar/skill/`, served with the origin baked in)
 Dry run (prints every change, writes nothing; read-only `mcp list` calls still run): `$env:QM_DRY_RUN=1; irm ... | iex`, or `& ([scriptblock]::Create((irm "<url>"))) -DryRun`, or `?dry=1` in the URL; sh: `curl ... | DRY_RUN=1 sh`. `QM_HOME` (PowerShell) redirects the skill and marker files, for tests.
 
 Update flow: the guide is never cached on clients, so guide changes need nothing. `INSTALLER_VERSION` (hash of `install.ps1`, `install.sh` and the stub `SKILL.md` templates) changes only when what the installer does changes; `GET /client-version` reports it next to `guideVersion` (hash of the guide text before the origin is filled in, so it is the same on every address). The stub tells the AI to pass its installed version to `get_guide`; when it differs, the reply starts with "UPDATE AVAILABLE" and the user's re-run one-liner.
+
+## Invites and one-click setup (Claude Desktop)
+
+For people who use the Claude desktop app and never type a command. On the home page, "Invite someone" takes a name and creates an invite: a random 32-character token bound to that name, stored in `<dataDir>/../invites.json` (`[{token, name, createdAt}]`). The card shows the personal link `<origin>/join/<token>` (copy button), "Download for Windows" / "Download for Mac", and the existing invites with Revoke. The token is the person's only credential: the link logs the browser in, the pack sets up Claude Desktop, and the connector uses the token as its key. Revoking turns off the link, the pack and the connector (a browser that already joined keeps its cookie until the password changes).
+
+Claude Desktop runs only local stdio MCP servers from its config file (its remote connectors need HTTPS), so the pack installs our own bridge, `quintanar/skill/bridge.mjs`, served at `/client/bridge.mjs`. It is a dependency-free Node 18+ ESM script: it reads newline-delimited JSON-RPC from stdin, POSTs each message to `<origin>/mcp?user=<name>` with `Authorization: Bearer <key>` and `Accept: application/json, text/event-stream` (plus `MCP-Protocol-Version` after initialize), and writes each reply as one line to stdout (JSON bodies and `text/event-stream` `data:` events; 202/204 = notification, nothing written). Only JSON-RPC goes to stdout; logs go to stderr. Network failures and 401/5xx answers become a JSON-RPC error for that request id with a plain message ("QuintanarMotion server not reachable at ..."). Settings: `--origin/--user/--key` or env `QM_ORIGIN`, `QM_USER`, `QM_KEY`. Other modes: `--check` (initialize + tools/list, prints "Connected ... N tools"), `--install-desktop <config file>...` (merges `mcpServers.quintanar = {command: <this node>, args: [<this file>], env: {QM_ORIGIN, QM_USER, QM_KEY}}` into each file, keeps everything else, creates missing folders/files, backs up an existing file once as `.bak`, an unreadable one as `.broken.bak`; `--dry-run` prints instead), `--version`. Updates: at every start it compares its own hash with `bridgeVersion` from `/client-version` and, if the server has a different bridge (and the download matches that hash), replaces its own file for the next start. The setup also re-downloads it every run.
+
+Packs (`/pack/<token>/windows.zip`, `/pack/<token>/mac.zip`, built with fflate; origin, name and token baked into the scripts):
+
+- Windows: `Set up QuintanarMotion.cmd` (runs the PowerShell part after its `#QMPS` line with `powershell -NoProfile -ExecutionPolicy Bypass`; template `skill/setup-windows.ps1`), `Open QuintanarMotion.url` (internet shortcut to the join link), `README - Windows.txt` (the "Run" / "More info > Run anyway" prompts).
+- Mac: `Set up QuintanarMotion.command` (bash 3.2 compatible, unix mode 0755 in the zip; template `skill/setup-mac.command`), `Open QuintanarMotion.webloc` (plist with the join link), `README - Mac.txt` (Gatekeeper first open: Control-click > Open, or System Settings > Privacy & Security > Open Anyway).
+
+What the setup scripts do, in order (every failure ends with one sentence "Please tell the person who sent you this file: ..."; the window stays open at the end):
+
+1. `GET /api/check` with the token. 401 = "This setup file no longer works. Please ask the person who sent it for a new one."
+2. Looks for Claude Desktop (Windows: Start menu app "Claude", `%LOCALAPPDATA%\AnthropicClaude`, config folders; Mac: `open -Ra Claude`) and the CLIs `claude`, `codex`, `gemini`. Neither: "install Claude from claude.ai/download first".
+3. Node.js: `~/.quintanar-motion/node` if it has Node 18+, else `node` on PATH if 18+, else downloads the newest LTS from nodejs.org/dist (`index.tab`; Windows `win-x64|arm64` zip, Mac `darwin-arm64|x64` tar.gz by `uname -m`) into `~/.quintanar-motion/node`. No admin, no installer.
+4. Downloads `<origin>/client/bridge.mjs` to `~/.quintanar-motion/bridge.mjs`.
+5. If Claude Desktop is open it is closed first, because it rewrites its config file while it runs. Windows closes it (only `Claude.exe` under `WindowsApps\Claude_*` or `AnthropicClaude`, never the Claude Code CLI); Mac asks in a dialog ("Restart Claude" / "Later") and quits it with `osascript`.
+6. `node bridge.mjs --install-desktop <files>`. Windows files: `%APPDATA%\Claude\claude_desktop_config.json` (always), `%LOCALAPPDATA%\Claude-Data\<install>\claude_desktop_config.json` (where newer Store versions keep it) and `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude\...` when present. Mac: `~/Library/Application Support/Claude/claude_desktop_config.json` (plus `Claude-Data/*/` if present). Then `node bridge.mjs --check`.
+7. If any AI CLI is installed, runs the served `install.ps1` (`-User -Key`) / `install.sh` (`QM_USER`, `QM_KEY` env) non-interactively; failures there are reported but do not stop the setup.
+8. Writes "Open QuintanarMotion" (`.url` / `.webloc`) to the Desktop.
+9. Starts Claude again if it closed it (Windows `shell:AppsFolder\<AppID>`, Mac `open -a Claude`), then prints "All set! ... ask: 'Show me my QuintanarMotion videos' ... double-click 'Open QuintanarMotion' on your Desktop."
+
+Test switches (env): `QM_DRY_RUN=1` prints every action and changes nothing; `QM_NO_RESTART=1` never closes or starts Claude; `QM_SKIP_CLI=1` skips step 7; `QM_PRIVATE_NODE=1` ignores Node on PATH; `QM_DESKTOP=<folder>` moves the shortcut. On Windows the profile folders come from `USERPROFILE`, `APPDATA` and `LOCALAPPDATA`, so a test can redirect them all into a scratch folder.
 
 ## FFmpeg upload pipeline
 
